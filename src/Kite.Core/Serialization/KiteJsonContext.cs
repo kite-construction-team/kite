@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Kite.Core.Logging;
 using Kite.Core.Models;
 
 namespace Kite.Core.Serialization;
@@ -13,6 +14,7 @@ namespace Kite.Core.Serialization;
     UseStringEnumConverter = true,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(ServerConfig))]
+[JsonSerializable(typeof(LogStoreConfig))]
 [JsonSerializable(typeof(ApplicationPoolConfig))]
 [JsonSerializable(typeof(SiteConfig))]
 [JsonSerializable(typeof(SiteFeaturesConfig))]

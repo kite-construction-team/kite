@@ -9,3 +9,5 @@ kite-data/logs/
 *.tmp.*
 TestResults/
 BenchmarkDotNet.Artifacts/
+.gradle/
+samples/Sample.KtorApi/build/

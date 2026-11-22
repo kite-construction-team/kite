@@ -1,0 +1,24 @@
+{
+  "$schema": "https://kite.local/schemas/site.v1.json",
+  "configVersion": "1.0",
+  "id": "sample-ktor-api",
+  "name": "ktor-api.local",
+  "desiredState": "Started",
+  "bindings": [
+    {
+      "protocol": "http",
+      "ipAddress": "*",
+      "port": 8083,
+      "host": "*"
+    }
+  ],
+  "rootApplication": {
+    "path": "/",
+    "poolId": "ktor-pool",
+    "physicalPath": "N:/Repo/kite/samples/Sample.KtorApi",
+    "hostingMode": "OutOfProcessProxy",
+    "executable": "java",
+    "arguments": "-jar build/libs/sample-ktor-api-all.jar --port {port}",
+    "enableStreamingPassThrough": true
+  }
+}

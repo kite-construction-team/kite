@@ -162,12 +162,31 @@ public sealed class ObservabilityConfig
     public bool EnableOpenTelemetryTracing { get; set; } = true;
     public string ActivitySourceName { get; set; } = "Kite.Server";
     public OtlpExportConfig Otlp { get; set; } = new();
+    public LogStoreConfig LogStore { get; set; } = new();
     public bool EnablePrometheusMetrics { get; set; } = true;
     public string MetricsPath { get; set; } = "/__kite/metrics";
     public bool EnableHealthEndpoints { get; set; } = true;
     public string HealthEndpointPath { get; set; } = "/__kite/healthz";
     public string ReadyEndpointPath { get; set; } = "/__kite/readyz";
     public AccessLogFormat AccessLogFormat { get; set; } = AccessLogFormat.W3C;
+}
+
+public sealed class LogStoreConfig
+{
+    public bool Enabled { get; set; } = true;
+    public int HttpPort { get; set; } = 0;
+    public string ListenHost { get; set; } = "127.0.0.1";
+    public string? UnixSocketPath { get; set; }
+    public string? BearerToken { get; set; }
+    public bool CaptureWorkerStdio { get; set; } = true;
+    public bool ParseJsonStdioLines { get; set; } = true;
+    public bool CaptureEdgeErrors { get; set; } = true;
+    public bool CaptureAllAccessLogs { get; set; } = false;
+    public int SegmentMaxMegabytes { get; set; } = 16;
+    public int BlockMaxBytes { get; set; } = 32_768;
+    public long MaxDiskMegabytes { get; set; } = 2048;
+    public int RetentionHours { get; set; } = 168;
+    public int IngestQueueCapacity { get; set; } = 65_536;
 }
 
 public sealed class ApplicationPoolConfig

@@ -33,6 +33,8 @@ public sealed class KiteHomeLayout
         SitesStateDirectory = Path.Combine(StateDirectory, "sites");
 
         LogsDirectory = Path.Combine(RootDirectory, "logs");
+        LogStoreDirectory = Path.Combine(LogsDirectory, "store");
+        LogStoreSegmentsDirectory = Path.Combine(LogStoreDirectory, "segments");
         ServerLogsDirectory = Path.Combine(LogsDirectory, "server");
         SitesLogsDirectory = Path.Combine(LogsDirectory, "sites");
         FrebLogsDirectory = Path.Combine(LogsDirectory, "freb");
@@ -50,6 +52,8 @@ public sealed class KiteHomeLayout
     public string PoolsStateDirectory { get; }
     public string SitesStateDirectory { get; }
     public string LogsDirectory { get; }
+    public string LogStoreDirectory { get; }
+    public string LogStoreSegmentsDirectory { get; }
     public string ServerLogsDirectory { get; }
     public string SitesLogsDirectory { get; }
     public string FrebLogsDirectory { get; }
@@ -57,6 +61,7 @@ public sealed class KiteHomeLayout
 
     public string ServerConfigPath => Path.Combine(ConfigDirectory, "server.json");
     public string ServerStatusPath => Path.Combine(StateDirectory, "server.status.json");
+    public string LogStoreStatusPath => Path.Combine(StateDirectory, "logstore.json");
     public string ServerLockPath => Path.Combine(StateDirectory, "server.lock");
 
     public string GetPoolConfigPath(string poolId) => Path.Combine(PoolsConfigDirectory, $"{SanitizeFileName(poolId)}.json");

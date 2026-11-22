@@ -1,6 +1,8 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using Kite.Core.Logging;
 using Kite.Core.Models;
 using Kite.Core.Routing;
 using Kite.Core.Serialization;
@@ -8,6 +10,7 @@ using Kite.Core.Storage;
 using Kite.Management.Core;
 using Kite.Management.Web;
 using Kite.Server.Hosting;
+using Kite.Server.LogStore;
 
 namespace Kite.Cli;
 
@@ -72,6 +75,9 @@ public static class KiteCliRunner
 
             case "logs":
                 return await TailLogsAsync(args, layout, output, ct).ConfigureAwait(false);
+
+            case "logstore":
+                return await RunLogStoreDaemonAsync(args, layout, output, ct).ConfigureAwait(false);
 
             case "schema":
                 return await ExportSchemaAsync(args, output, error, ct).ConfigureAwait(false);
@@ -325,38 +331,177 @@ public static class KiteCliRunner
         return 0;
     }
 
-    private static async Task<int> TailLogsAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> RunLogStoreDaemonAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
     {
-        string? siteId = ReadOption(args, "--site");
-        int maxLines = int.TryParse(ReadOption(args, "--lines"), out int n) ? Math.Clamp(n, 1, 1000) : 25;
-        bool follow = args.Any(a => a.Equals("--tail", StringComparison.OrdinalIgnoreCase));
+        layout.EnsureDirectoriesCreated();
+        string? portStr = ReadOption(args, "--port");
+        string? host = ReadOption(args, "--host");
+        string? unix = ReadOption(args, "--unix-socket");
+        string? token = ReadOption(args, "--token");
 
-        var svc = new KiteManagementService(layout);
-        ManagementWorkspaceSnapshot snap = await svc.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
-        string targetSite = siteId ?? snap.Sites.FirstOrDefault()?.Config.Id ?? "default-site";
-
-        IReadOnlyList<string> lines = await svc.ReadRecentSiteLogsAsync(targetSite, maxLines, ct).ConfigureAwait(false);
-        foreach (string line in lines)
+        var cfg = new LogStoreConfig
         {
-            await output.WriteLineAsync(line).ConfigureAwait(false);
+            Enabled = true,
+            HttpPort = int.TryParse(portStr, out int p) ? Math.Clamp(p, 0, 65535) : 4319,
+            ListenHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim(),
+            UnixSocketPath = string.IsNullOrWhiteSpace(unix) ? null : unix.Trim(),
+            BearerToken = string.IsNullOrWhiteSpace(token) ? null : token
+        };
+
+        await using var service = new KiteLogStoreService(layout, cfg, writeStatusDescriptor: true);
+        await service.StartAsync(ct).ConfigureAwait(false);
+
+        LogStoreEndpointDescriptor? d = service.EndpointDescriptor;
+        await output.WriteLineAsync($"Kite Log Store running (KITE_HOME={layout.RootDirectory})").ConfigureAwait(false);
+        await output.WriteLineAsync($"  HTTP Query/API : {d?.HttpUrl}").ConfigureAwait(false);
+        await output.WriteLineAsync($"  NDJSON Ingest  : {d?.IngestUrl}").ConfigureAwait(false);
+        await output.WriteLineAsync($"  OTLP/HTTP Logs : {d?.OtlpLogsUrl}").ConfigureAwait(false);
+        await output.WriteLineAsync($"  SSE Live Tail  : {d?.TailUrl}").ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(d?.UnixSocketPath))
+        {
+            await output.WriteLineAsync($"  Unix Socket    : {d.UnixSocketPath}").ConfigureAwait(false);
+        }
+        await output.WriteLineAsync("Press Ctrl+C or SIGTERM to flush segments and exit.").ConfigureAwait(false);
+
+        try
+        {
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
         }
 
-        if (follow && !ct.IsCancellationRequested)
+        return 0;
+    }
+
+    private static async Task<int> TailLogsAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    {
+        bool showStats = args.Any(a => a.Equals("--stats", StringComparison.OrdinalIgnoreCase));
+        bool jsonOutput = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase));
+        bool follow = args.Any(a => a.Equals("--tail", StringComparison.OrdinalIgnoreCase) || a.Equals("-f", StringComparison.OrdinalIgnoreCase));
+
+        string? appFilter = ReadOption(args, "--app") ?? ReadOption(args, "--site");
+        string? poolFilter = ReadOption(args, "--pool");
+        string? workerFilter = ReadOption(args, "--worker");
+        string? streamRaw = ReadOption(args, "--stream");
+        string? levelRaw = ReadOption(args, "--level") ?? ReadOption(args, "--min-level");
+        string? queryText = ReadOption(args, "--q") ?? ReadOption(args, "--query");
+        string? traceId = ReadOption(args, "--trace") ?? ReadOption(args, "--trace-id");
+        string? sinceRaw = ReadOption(args, "--since");
+        int maxLines = int.TryParse(ReadOption(args, "--lines") ?? ReadOption(args, "--limit"), out int n)
+            ? Math.Clamp(n, 1, 5000)
+            : 25;
+
+        KiteLogLevel? minLevel = string.IsNullOrWhiteSpace(levelRaw)
+            ? null
+            : LogLineParser.ParseLevel(levelRaw, KiteLogLevel.Info);
+
+        KiteLogStreamKind? streamKind = !string.IsNullOrWhiteSpace(streamRaw) &&
+                                        Enum.TryParse<KiteLogStreamKind>(streamRaw, ignoreCase: true, out KiteLogStreamKind sk)
+            ? sk
+            : null;
+
+        DateTimeOffset? fromUtc = LogQueryUrlParser.ParseRelativeOrAbsoluteTime(sinceRaw, DateTimeOffset.UtcNow);
+
+        using var client = new KiteLogStoreClient(layout);
+        if (showStats)
         {
-            int seen = lines.Count;
-            while (!ct.IsCancellationRequested)
+            LogStoreStats stats = await client.GetStatsAsync(ct).ConfigureAwait(false);
+            if (jsonOutput)
             {
-                try { await Task.Delay(500, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
-                IReadOnlyList<string> updated = await svc.ReadRecentSiteLogsAsync(targetSite, maxLines, ct).ConfigureAwait(false);
-                for (int i = seen; i < updated.Count; i++)
+                await output.WriteLineAsync(JsonSerializer.Serialize(stats, LogStoreJsonContext.Default.LogStoreStats)).ConfigureAwait(false);
+            }
+            else
+            {
+                await output.WriteLineAsync($"Kite Log Store ({layout.LogStoreDirectory})").ConfigureAwait(false);
+                await output.WriteLineAsync($"  Service Endpoint : {stats.EndpointHttpUrl ?? "(offline — direct disk mode)"}").ConfigureAwait(false);
+                await output.WriteLineAsync($"  Total Records    : {stats.TotalRecords:N0} (hot={stats.ActiveHotRecords}, dropped={stats.DroppedRecords}, latestSeq={stats.LatestSeq})").ConfigureAwait(false);
+                await output.WriteLineAsync($"  Footprint        : {stats.CompressedBytes:N0} B compressed / {stats.RawBytes:N0} B raw ({stats.CompressionRatio:F2}x ratio)").ConfigureAwait(false);
+                await output.WriteLineAsync($"  Segments/Blocks  : {stats.SegmentCount} segments ({stats.SealedSegmentCount} sealed), {stats.BlockCount} blocks").ConfigureAwait(false);
+                foreach (AppLogCount app in stats.PerAppCounts)
                 {
-                    await output.WriteLineAsync(updated[i]).ConfigureAwait(false);
+                    await output.WriteLineAsync($"  App '{app.App}': {app.TotalCount:N0} records ({app.ErrorCount:N0} err/fatal)").ConfigureAwait(false);
                 }
-                seen = updated.Count;
+            }
+            return 0;
+        }
+
+        var filter = new LogQueryRequest
+        {
+            App = appFilter,
+            Pool = poolFilter,
+            Worker = workerFilter,
+            Stream = streamKind,
+            MinLevel = minLevel,
+            Query = queryText,
+            TraceId = traceId,
+            FromUtc = fromUtc,
+            Limit = maxLines,
+            Descending = true
+        };
+
+        if (follow)
+        {
+            await client.StreamTailAsync(filter, maxLines, async rec =>
+            {
+                await WriteFormattedLogRecordAsync(output, rec, jsonOutput).ConfigureAwait(false);
+            }, ct).ConfigureAwait(false);
+            return 0;
+        }
+
+        LogQueryResponse resp = await client.QueryAsync(filter, ct).ConfigureAwait(false);
+        if (resp.Records.Count > 0)
+        {
+            // Print chronological oldest -> newest for comfortable terminal reading
+            for (int i = resp.Records.Count - 1; i >= 0; i--)
+            {
+                await WriteFormattedLogRecordAsync(output, resp.Records[i], jsonOutput).ConfigureAwait(false);
+            }
+            return 0;
+        }
+
+        // Preserve legacy W3C access log fallback when no structured filters are set and indexed store has no entries yet
+        bool hasStructuredFilters = appFilter is null && poolFilter is null && workerFilter is null &&
+                                    streamKind is null && minLevel is null && queryText is null &&
+                                    traceId is null && fromUtc is null;
+        if (hasStructuredFilters || !string.IsNullOrWhiteSpace(appFilter))
+        {
+            var svc = new KiteManagementService(layout);
+            ManagementWorkspaceSnapshot snap = await svc.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
+            string targetSite = appFilter ?? snap.Sites.FirstOrDefault()?.Config.Id ?? "default-site";
+            IReadOnlyList<string> lines = await svc.ReadRecentSiteLogsAsync(targetSite, maxLines, ct).ConfigureAwait(false);
+            foreach (string line in lines)
+            {
+                await output.WriteLineAsync(line).ConfigureAwait(false);
             }
         }
 
         return 0;
+    }
+
+    private static ValueTask WriteFormattedLogRecordAsync(TextWriter output, LogRecordView rec, bool jsonOutput)
+    {
+        if (jsonOutput)
+        {
+            return new ValueTask(output.WriteLineAsync(JsonSerializer.Serialize(rec, LogStoreJsonContext.Default.LogRecordView)));
+        }
+
+        string lvlTag = rec.Level switch
+        {
+            KiteLogLevel.Trace => "TRC",
+            KiteLogLevel.Debug => "DBG",
+            KiteLogLevel.Info => "INF",
+            KiteLogLevel.Warning => "WRN",
+            KiteLogLevel.Error => "ERR",
+            KiteLogLevel.Fatal => "FTL",
+            _ => "INF"
+        };
+        string tracePart = string.IsNullOrEmpty(rec.TraceId) ? string.Empty : $" trace={rec.TraceId}";
+        string attrPart = rec.Attributes is { Count: > 0 }
+            ? " {" + string.Join(", ", rec.Attributes.Select(kv => $"{kv.Key}={kv.Value}")) + "}"
+            : string.Empty;
+        string formatted = $"{rec.TimestampUtc:yyyy-MM-dd HH:mm:ss.fff} [{lvlTag}] [{rec.App}/{rec.Worker}]{tracePart} {rec.Message}{attrPart}";
+        return new ValueTask(output.WriteLineAsync(formatted));
     }
 
     private static async Task<int> ExportSchemaAsync(string[] args, TextWriter output, TextWriter error, CancellationToken ct)
@@ -425,7 +570,8 @@ public static class KiteCliRunner
         output.WriteLine("  reload [--home <path>]");
         output.WriteLine("  route-test <url> [--home <path>]");
         output.WriteLine("  certs status [--home <path>]");
-        output.WriteLine("  logs [--site <id>] [--lines <n>] [--tail] [--home <path>]");
+        output.WriteLine("  logs [--app <id>] [--pool <id>] [--worker <id>] [--level <lvl>] [--q <query>] [--trace <id>] [--since <15m|1h>] [--lines <n>] [--tail] [--json] [--stats] [--home <path>]");
+        output.WriteLine("  logstore [--port <n>] [--host <ip>] [--unix-socket <path>] [--token <secret>] [--home <path>]");
         output.WriteLine("  schema <server|pool|site|all> [--out <dir>]");
         output.WriteLine("  history [--home <path>]");
         output.WriteLine("  rollback <snapshotId> [--home <path>]");

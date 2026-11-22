@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Web;
+using Kite.Core.Logging;
 using Kite.Core.Memory;
 using Kite.Core.Models;
 using Kite.Core.Routing;
@@ -24,6 +25,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
 {
     private readonly string? _registryDirectoryOverride;
     private KiteManagementService _managementService;
+    private KiteLogStoreClient? _logStoreClient;
     private IReadOnlyList<InstanceDescriptor> _cachedFleetInstances = [];
     private long _cachedFleetAtTick;
     private bool _started;
@@ -36,6 +38,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
     }
 
     public KiteManagementService ManagementService => _managementService;
+    public KiteLogStoreClient LogStoreClient => _logStoreClient ??= new KiteLogStoreClient(_managementService.Layout);
 
     public void SwitchWorkspace(string kiteHomePath)
     {
@@ -43,7 +46,10 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         string full = Path.GetFullPath(kiteHomePath);
         if (!string.Equals(full, _managementService.Layout.RootDirectory, StringComparison.OrdinalIgnoreCase))
         {
-            _managementService = new KiteManagementService(new KiteHomeLayout(full));
+            var newLayout = new KiteHomeLayout(full);
+            _managementService = new KiteManagementService(newLayout);
+            _logStoreClient?.Dispose();
+            _logStoreClient = null;
             Volatile.Write(ref _cachedFleetAtTick, 0);
         }
     }
@@ -86,6 +92,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         {
             try
             {
+                await Task.Delay(150).ConfigureAwait(false);
                 ManagementWorkspaceSnapshot snap = await _managementService.GetWorkspaceSnapshotAsync(CancellationToken.None).ConfigureAwait(false);
                 IReadOnlyList<InstanceDescriptor> bgFleet = await ListFleetInstancesAsync(CancellationToken.None).ConfigureAwait(false);
                 StringBuilder bgSb = KiteObjectPools.StringBuilderPool.Get();
@@ -205,6 +212,27 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             ms.Write(jsonBytes);
             ms.Position = 0;
             return new InMemoryUiResponse(200, "application/json; charset=utf-8", new Dictionary<string, string>(), ms);
+        }
+
+        if (path.Equals("/api/logs/query", StringComparison.OrdinalIgnoreCase))
+        {
+            LogQueryRequest logReq = LogQueryUrlParser.ParseQueryString(query, DateTimeOffset.UtcNow);
+            LogQueryResponse logResp = await LogStoreClient.QueryAsync(logReq, ct).ConfigureAwait(false);
+            byte[] jsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(logResp, LogStoreJsonContext.Default.LogQueryResponse));
+            var ms = new SegmentedBufferStream();
+            ms.Write(jsonBytes);
+            ms.Position = 0;
+            return new InMemoryUiResponse(200, "application/json; charset=utf-8", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Cache-Control"] = "no-store" }, ms);
+        }
+
+        if (path.Equals("/api/logs/stats", StringComparison.OrdinalIgnoreCase))
+        {
+            LogStoreStats stats = await LogStoreClient.GetStatsAsync(ct).ConfigureAwait(false);
+            byte[] jsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(stats, LogStoreJsonContext.Default.LogStoreStats));
+            var ms = new SegmentedBufferStream();
+            ms.Write(jsonBytes);
+            ms.Position = 0;
+            return new InMemoryUiResponse(200, "application/json; charset=utf-8", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Cache-Control"] = "no-store" }, ms);
         }
 
         if (path.Equals("/partials/config-modals", StringComparison.OrdinalIgnoreCase))
@@ -332,11 +360,19 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                 : workspace.Pools[0];
         }
 
+        LogQueryRequest? activeLogFilter = null;
+        LogQueryResponse? activeLogResponse = null;
+        if (scope == "logs")
+        {
+            activeLogFilter = LogQueryUrlParser.ParseQueryString(query, DateTimeOffset.UtcNow);
+            activeLogResponse = await LogStoreClient.QueryAsync(activeLogFilter, ct).ConfigureAwait(false);
+        }
+
         var bodyBuffer = new SegmentedBufferStream();
         StringBuilder sb = KiteObjectPools.StringBuilderPool.Get();
         try
         {
-            RenderPageHtml(sb, workspace, scope, entity, tab, flashMessage, selectedPool, selectedSite, recentSiteLogs, recentFrebTraces, fleetInstances);
+            RenderPageHtml(sb, workspace, scope, entity, tab, flashMessage, selectedPool, selectedSite, recentSiteLogs, recentFrebTraces, fleetInstances, activeLogResponse, activeLogFilter);
             byte[] utf8 = Encoding.UTF8.GetBytes(sb.ToString());
             bodyBuffer.Write(utf8);
             bodyBuffer.Position = 0;
@@ -836,16 +872,19 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         SiteCompositeView? selectedSite,
         IReadOnlyList<string> recentSiteLogs,
         IReadOnlyList<FrebTraceRecord> recentFrebTraces,
-        IReadOnlyList<InstanceDescriptor>? fleetInstances = null)
+        IReadOnlyList<InstanceDescriptor>? fleetInstances = null,
+        LogQueryResponse? logStoreResponse = null,
+        LogQueryRequest? logStoreFilter = null)
     {
         ServerConfig srvCfg = workspace.ServerConfig;
         ServerStatus? srvStatus = workspace.ServerStatus;
         bool isOnline = workspace.IsServerOnline;
 
-        bool isConfigView = scope == "config" || (scope == "server" && string.Equals(tab, "settings", StringComparison.OrdinalIgnoreCase));
-        bool isWorkersView = scope == "workers" || (scope == "sites" && string.Equals(tab, "logs", StringComparison.OrdinalIgnoreCase));
-        bool isSitesOrPoolsView = !isWorkersView && (scope is "sites" or "pools");
-        bool isDashboardView = !isConfigView && !isWorkersView && !isSitesOrPoolsView;
+        bool isLogsView = scope == "logs";
+        bool isConfigView = !isLogsView && (scope == "config" || (scope == "server" && string.Equals(tab, "settings", StringComparison.OrdinalIgnoreCase)));
+        bool isWorkersView = !isLogsView && (scope == "workers" || (scope == "sites" && string.Equals(tab, "logs", StringComparison.OrdinalIgnoreCase)));
+        bool isSitesOrPoolsView = !isLogsView && !isWorkersView && (scope is "sites" or "pools");
+        bool isDashboardView = !isLogsView && !isConfigView && !isWorkersView && !isSitesOrPoolsView;
 
         int onlineSitesCount = workspace.Sites.Count(s => s.EffectiveState == RuntimeResourceState.Started);
         int runningPoolsCount = workspace.Pools.Count(p => p.EffectiveState == RuntimeResourceState.Started);
@@ -984,6 +1023,9 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         string navWorkersCls = isWorkersView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
             : "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+        string navLogsCls = isLogsView
+            ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
+            : "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
 
         sb.Append($"""
             <aside class="fixed left-0 top-14 bottom-8 w-72 bg-surface-container-low/95 border-b border-surface-variant z-40 flex flex-col justify-between overflow-y-auto" style="border-right: 1px solid rgba(255,255,255,0.07);">
@@ -1011,6 +1053,10 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                         <a href="/?scope=workers" class="{navWorkersCls}" data-path="worker-processes-and-tracing">
                             <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
                             <span>Worker Processes &amp; Tracing</span>
+                        </a>
+                        <a href="/?scope=logs" class="{navLogsCls}" data-path="log-store-explorer">
+                            <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                            <span>Log Store Service</span>
                         </a>
                     </nav>
 
@@ -1110,7 +1156,11 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                 """);
         }
 
-        if (isDashboardView)
+        if (isLogsView)
+        {
+            RenderLogStoreExplorerView(sb, workspace, logStoreResponse ?? new LogQueryResponse(), logStoreFilter ?? new LogQueryRequest());
+        }
+        else if (isDashboardView)
         {
             RenderDashboardAndTelemetryView(sb, workspace, recentSiteLogs);
         }
@@ -2568,7 +2618,11 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         return idx == 0 ? "resource" : new string(buf[..idx]);
     }
 
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        _logStoreClient?.Dispose();
+        return ValueTask.CompletedTask;
+    }
 }
 
 public sealed record InMemoryUiResponse(

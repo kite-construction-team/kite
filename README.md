@@ -690,6 +690,19 @@ Built directly into `config/server.json` → `observability`:
       "Authorization": "Bearer otlp-token"
     }
   },
+  "logStore": {
+    "enabled": true,
+    "httpPort": 0,
+    "listenHost": "127.0.0.1",
+    "captureWorkerStdio": true,
+    "parseJsonStdioLines": true,
+    "captureEdgeErrors": true,
+    "captureAllAccessLogs": false,
+    "segmentMaxMegabytes": 16,
+    "blockMaxBytes": 32768,
+    "maxDiskMegabytes": 2048,
+    "retentionHours": 168
+  },
   "enablePrometheusMetrics": true,
   "metricsPath": "/__kite/metrics",
   "enableHealthEndpoints": true,
@@ -698,7 +711,8 @@ Built directly into `config/server.json` → `observability`:
   "accessLogFormat": "Both"
 }
 ```
-- Access logs write lock-free via pooled spans as W3C `.log`, structured `.ndjson` (`TraceId` + timings), or `Both` into `<KITE_HOME>/logs/sites/<siteId>/`, and stream alongside Failed Request Traces (FREB) and worker diagnostics (`Recycle`, `Dump`, `Threads`, `Stdout`, `Kill`) in **Worker Processes & Tracing**:
+- Access logs write lock-free via pooled spans as W3C `.log`, structured `.ndjson` (`TraceId` + timings), or `Both` into `<KITE_HOME>/logs/sites/<siteId>/`, and stream alongside Failed Request Traces (FREB) and worker diagnostics (`Recycle`, `Dump`, `Threads`, `Stdout`, `Kill`) in **Worker Processes & Tracing**.
+- **Built-In Segmented Log Store Service (`logs/store/` & `/?scope=logs`)**: Every running `Kite.Server` (or standalone `kite logstore`) hosts an indexed, ZLib-compressed segmented binary log store (`*.klog` + 136-byte sparse `*.kidx` block directory with 128-bit entity & 512-bit trigram Bloom filters). It automatically captures hosted app `stdout`/`stderr` (including Pino/Serilog/JSON-line severity & `traceId` extraction) and exposes loopback HTTP + Unix domain socket endpoints (`POST /v1/ingest` NDJSON, `POST /v1/logs` OTLP/HTTP JSON, `GET /v1/query`, `GET /v1/tail` SSE, `GET /v1/stats`), automatically injecting `KITE_LOG_URL`, `KITE_LOG_INGEST_URL`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `KITE_LOG_APP`, `KITE_LOG_POOL`, and `KITE_LOG_WORKER` into spawned workers.
 
 ![Kite Manager Studio — Active Worker Processes, W3C Access Logs & FREB Tracing](./docs/images/studio-workers-tracing.png)
 
@@ -748,7 +762,8 @@ Kite lets you run multiple isolated server instances on the same dev machine wit
 | `kite reload [--home <path>]` | Force config check & print snapshot summary |
 | `kite route-test <url> [--home <path>]` | Simulate host/SNI, virtual path, gateway route rule & rewrite matching without HTTP traffic |
 | `kite certs status [--home <path>]` | Inspect all binding certs, ACME provisioning status, thumbprints & expiry |
-| `kite logs [--site <id>] [--lines <n>] [--tail] [--home <path>]` | Inspect or live-tail W3C/JSON access logs |
+| `kite logs [--app <id>] [--pool <id>] [--worker <id>] [--level <lvl>] [--q <query>] [--trace <id>] [--since <15m\|1h>] [--lines <n>] [--tail] [--json] [--stats] [--home <path>]` | Query, filter, inspect stats, or SSE live-tail the indexed Log Store (works both live & offline) |
+| `kite logstore [--port <n>] [--host <ip>] [--unix-socket <path>] [--token <secret>] [--home <path>]` | Run Kite Log Store as a standalone daemon with HTTP/Unix-socket ingestion & query APIs |
 | `kite schema <server\|pool\|site\|all> [--out <dir>]` | Export JSON Schema files for editor validation |
 | `kite history [--home <path>]` | List automatic config snapshots in `config/.history/` |
 | `kite rollback <snapshotId> [--home <path>]` | Restore a previous configuration snapshot atomically |
@@ -775,16 +790,37 @@ All frameworks measured sequentially inside the same single-host WSL2 Docker env
 | Framework / Mode | Plaintext Peak (`req/s`) | Plaintext Tier | JSON Peak (`req/s`) | JSON Tier | Notes |
 | :--- | ---: | :--- | ---: | :--- | :--- |
 | **`aspnetcore`** [Platform] | 2,480,704.25 | `c=4096` | 231,117.47 | `c=256` | Stripped raw `IHttpConnection` socket baseline (no HTTP pipeline; baseline reference run) |
-| **`aspnetcore-minimal`** | 1,463,769.07 | `c=4096` | 200,955.80 | `c=512` | Raw Kestrel + Minimal APIs (no host routing, module chain, or telemetry) |
-| **`kite`** [Edge Plugin, Optimized] | **1,066,646.47** | `c=1024` | **190,719.20** | `c=512` | `[ThreadStatic]` telemetry, lock-free `EdgePluginHost`, single-lookup routing, known-header fast-paths (`+47.5%` vs. initial `723k`; `1,238,830` req/s in 5s cold burst) |
-| `nginx` [Static] | 367,905.80 | `c=256` | — | — | Native C Nginx (`default` TFB profile; Kite is **2.90x** faster on plaintext here) |
-| **`kite-ipc`** (`KiteWorkerIpc`) | **92,435.20** | `c=1024` | **71,729.07** | `c=512` | `Kite.Server` over buffered persistent `NamedPipe`/UDS `KiteIpcProtocol` into isolated `AssemblyLoadContext` |
-| **`kite-proxy`** (`OutOfProcessProxy`) | **78,455.56** | `c=1024` | **63,564.33** | `c=512` | `Kite.Server` reverse-proxying HTTP/1.1 over Unix domain sockets to child `Kite.TechEmpower.App` (`KiteWorkerIpc` is **+17.8%** plaintext / **+12.8%** JSON faster) |
+| **`aspnetcore-minimal`** | 1,372,088.53 | `c=1024` | 199,275.67 | `c=512` | Raw Kestrel + Minimal APIs (no host routing, module chain, or telemetry) |
+| **`kite`** [Edge Plugin, Optimized] | **1,093,996.00** | `c=4096` | **187,939.60** | `c=512` | `[ThreadStatic]` telemetry, lock-free `EdgePluginHost`, single-lookup routing, known-header fast-paths (`1,238,830` req/s in 5s burst) |
+| `nginx` [Static] | 367,905.80 | `c=256` | — | — | Native C Nginx (`default` TFB profile; Kite is **2.97x** faster on plaintext here) |
+| **`kite-ipc`** (`KiteWorkerIpc`) | **90,452.69** | `c=256` | **71,978.53** | `c=512` | `Kite.Server` over buffered persistent `NamedPipe`/UDS `KiteIpcProtocol` into isolated `AssemblyLoadContext` |
+| **`kite-proxy`** (`OutOfProcessProxy`) | **86,622.67** | `c=1024` | **59,574.25** | `c=512` | `Kite.Server` reverse-proxying HTTP/1.1 over Unix domain sockets to child `Kite.TechEmpower.App` (`KiteWorkerIpc` is **+4.4%** plaintext / **+20.8%** JSON faster) |
 
 > [!TIP]
-> **Pipeline Overhead Breakdown**: Compared against bare `aspnetcore-minimal`, Kite's full reverse-proxy front door (`HostRouteTable` lookup, RFC 9112 `Host` validation, `PipelineActiveModules` security/CORS/header checks, `Server`/`Date` emission, thread-local telemetry, and `EdgePluginHost` dispatch) achieves **94.9%** of bare Kestrel Minimal API throughput on real per-request JSON serialization (**190,719** vs **200,956 req/s**) and **72.9%** on `16x`-pipelined synthetic plaintext (**1,066,646** vs **1,463,769 req/s**), while in-process Edge Plugins deliver **11.5x–13.6x** the plaintext throughput of out-of-process worker hops.
+> **Pipeline Overhead Breakdown**: Compared against bare `aspnetcore-minimal`, Kite's full reverse-proxy front door (`HostRouteTable` lookup, RFC 9112 `Host` validation, `PipelineActiveModules` security/CORS/header checks, `Server`/`X-Content-Type-Options` emission, thread-local telemetry, and `EdgePluginHost` dispatch) achieves **94.3%** of bare Kestrel Minimal API throughput on real per-request JSON serialization (**187,940** vs **199,276 req/s**) and **79.7%** on `16x`-pipelined synthetic plaintext (**1,093,996** vs **1,372,089 req/s**), while in-process Edge Plugins deliver **12.1x–12.6x** the plaintext throughput of out-of-process worker hops.
 
-### 2. Full PostgreSQL 18 Suite (`Kite [Edge Plugin]`)
+### 2. Why Kite Is Slower Than `aspnetcore` & `aspnetcore-minimal`
+
+The throughput gaps across the table split into **three distinct architectural tiers**:
+
+1. **`aspnetcore` Platform (~2.48M) vs. Both `aspnetcore-minimal` (1.37M) and `kite` (1.09M)**
+   * TechEmpower's `aspnetcore` Platform entry isn't a typical ASP.NET Core app — it bypasses `WebApplication`, `HttpContext`, `IHeaderDictionary`, `RequestDelegate`, and middleware entirely, implementing Kestrel's low-level transport connection handler and writing pre-formatted wire bytes directly to the socket `PipeWriter`.
+   * On `16x`-pipelined 13-byte `/plaintext`, almost 100% of CPU time goes into HTTP framing/dispatch rather than app logic. Once real serialization work is introduced on `/json`, `kite` reaches **81.3%** of raw Platform throughput (**187,940** vs **231,117 req/s**) and **94.3%** of `aspnetcore-minimal`.
+
+2. **`kite` (1.09M Plaintext) vs. `aspnetcore-minimal` (1.37M Plaintext)**
+   Even though [`TechEmpowerEdgeMiddleware`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerEdgeMiddleware.cs) writes synchronously to `context.Response.BodyWriter` and short-circuits with `ValueTask.FromResult(false)`, `Kite.Server` executes its multi-tenant front-door hot path around every request before reaching the plugin:
+   * **Pre-pipeline WebSocket upgrade branch** ([`KiteServerEngine.cs`](./src/Kite.Server/Hosting/KiteServerEngine.cs)): Every request enters `app.Run(ctx => ctx.Request.Headers.Upgrade.Count > 0 ? wsPipelineDelegate(ctx) : _pipeline.ExecuteAsync(ctx))`, performing an `Upgrade` header lookup and delegate hop first.
+   * **Per-request telemetry & latency sampling** ([`KiteRequestPipeline.cs`](./src/Kite.Server/Pipeline/KiteRequestPipeline.cs)): Reads `[ThreadStatic]` `ThreadTelemetrySlot`, executes `Volatile.Write` increments on `Entered`, `siteSlot.Requests`, `Status2xx` (global + site), and `Completed`, checks `ContentLength`, extracts `Path.Value`, and samples `Stopwatch.GetTimestamp()` on 1 in 64 requests (`(entered & 63) == 1`).
+   * **Multi-tenant RFC 9112 `Host` validation & routing** ([`HostRouteTable.cs`](./src/Kite.Core/Routing/HostRouteTable.cs)): Reads `request.Headers.Host`, validates single-host presence (`ValidateHostHeader`), and runs `TryMatchSite` over `FrozenDictionary<int, PortRouteGroup>` (trying named-host match before wildcard `*` fallback).
+   * **Security/compliance response headers on every reply** ([`CustomHeadersAndCorsModule.cs`](./src/Kite.Server/HttpModules/CustomHeadersAndCorsModule.cs)): With `stripServerHeader: false` in [`server.json`](./benchmarks/techempower/kite-data/config/server.json) and `inheritServerDefaults: true` in [`default-site.json`](./benchmarks/techempower/kite-data/config/sites/default-site.json), Kite writes both `Server: Kite/2.0` and `X-Content-Type-Options: nosniff` to `context.Response.Headers` on every response (extra dictionary writes and serialized wire bytes omitted by `aspnetcore-minimal`).
+   * **Plugin dispatch & socket scheduling defaults** ([`EdgePluginHost.cs`](./src/Kite.Server/Plugins/EdgePluginHost.cs), [`ConfigModels.cs`](./src/Kite.Core/Models/ConfigModels.cs)): Invokes `IKiteEdgeMiddleware` inside a collectible `AssemblyLoadContext` and runs `FinalizeRequest`; additionally, `TransportConfig.EnableInlineSocketScheduling` defaults to `false` (not overridden in `server.json`), so Kestrel `SocketsTransportOptions.UnsafePreferInlineScheduling` remains disabled and socket continuations schedule via the ThreadPool instead of running inline on I/O threads.
+
+3. **`kite-ipc` (90.5k) & `kite-proxy` (86.6k) vs. In-Process `kite` (1.09M)**
+   Unlike the Edge Plugin, neither worker mode short-circuits before `ExecutePostPluginsAsync`. Both enter the full async `ExecutePostPluginsCoreAsync` pipeline (async `Task` state machine, `RouteContextPool` rent/return, auth/caching/compression checks) and cross an asynchronous IPC/process boundary that breaks synchronous 16x HTTP/1.1 pipeline batching on Kestrel's socket buffer:
+   * **`kite-ipc`** ([`ApplicationPoolSupervisor.cs`](./src/Kite.Server/Pools/ApplicationPoolSupervisor.cs)): Awaits `RentPipeConnectionAsync`, allocates/copies every request header into `List<KeyValuePair<string, string>>` + formats a `Forwarded` header, flushes binary frames over a `NamedPipeClientStream`/UDS, awaits the isolated `AssemblyLoadContext` worker (`Kite.TechEmpower.App`), and copies response headers/body frames back.
+   * **`kite-proxy`** ([`HttpProxyForwarder.cs`](./src/Kite.Server/Pools/HttpProxyForwarder.cs)): Pays two complete HTTP/1.1 stacks and a Unix domain socket / process hop per request — front-end Kestrel parse → allocate `HttpRequestMessage` + copy headers + format `Forwarded`/`X-Forwarded-*` → `SocketsHttpHandler` over UDS → child `Kite.TechEmpower.App` Kestrel parse/serialize → copy response headers & body stream (`CopyToAsync`) back through front-end Kestrel.
+
+### 3. Full PostgreSQL 18 Suite (`Kite [Edge Plugin]`)
 
 Measured with `Npgsql 10.0.0` (`NpgsqlSlimDataSourceBuilder`, `NpgsqlBatch` pipelining, `No Reset On Close=true`) in [`TechEmpowerDb`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerDb.cs) via `./tfb --test kite --type db query update fortune cached-query`:
 
@@ -801,7 +837,7 @@ Measured with `Npgsql 10.0.0` (`NpgsqlSlimDataSourceBuilder`, `NpgsqlBatch` pipe
 
 *(Note: TFB `./tfb --mode verify` passes all 7 `kite` checks and both `kite-ipc` / `kite-proxy` checks with zero `tfb` audit issues; `update` reports `WARN` rather than `PASS` solely because Postgres' index scan during the bulk `UPDATE` increments heap `n_tup_fetch` alongside the 20 `SELECT`s, with exact `10,752/10,752` executed SQL statements and `0` failed transactions.)*
 
-### 3. Benchmark Methodology & Important Disclaimers
+### 4. Benchmark Methodology & Important Disclaimers
 
 1. **Three Hosting Architectures Exercised**:
    - `kite` (**Kite [Edge Plugin]**) executes `plaintext`, `json`, `cached-queries`, and all PostgreSQL 18 tests in-process via [`TechEmpowerEdgeMiddleware`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerEdgeMiddleware.cs) after `HostRouteTable` site resolution and pipeline bitmask checks.

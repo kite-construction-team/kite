@@ -9,5 +9,258 @@
   "enableAltSvcHeader": true,
   "defaultCompressionEnabled": true,
   "defaultCachingEnabled": true,
-  "statusPublishIntervalMilliseconds": 1000
+  "statusPublishIntervalMilliseconds": 1000,
+  "transport": {
+    "enableHttp3": false,
+    "enableQuicZeroRtt": false,
+    "altSvcMaxAgeSeconds": 86400,
+    "minRequestBodyDataRateBytesPerSecond": 240,
+    "minResponseDataRateBytesPerSecond": 240,
+    "slowlorisGracePeriodSeconds": 5,
+    "gracefulDrainTimeoutSeconds": 15,
+    "enableInlineSocketScheduling": false,
+    "waitForDataBeforeAllocatingBuffer": true
+  },
+  "observability": {
+    "enableOpenTelemetryTracing": true,
+    "activitySourceName": "Kite.Server",
+    "otlp": {
+      "enabled": false,
+      "endpointUrl": "http://127.0.0.1:4318/v1/traces",
+      "exportIntervalMilliseconds": 5000,
+      "maxBatchSize": 128,
+      "serviceName": "Kite.Server",
+      "headers": {}
+    },
+    "logStore": {
+      "enabled": true,
+      "httpPort": 0,
+      "listenHost": "127.0.0.1",
+      "captureWorkerStdio": true,
+      "parseJsonStdioLines": true,
+      "captureEdgeErrors": true,
+      "captureAllAccessLogs": false,
+      "segmentMaxMegabytes": 16,
+      "blockMaxBytes": 32768,
+      "maxDiskMegabytes": 2048,
+      "retentionHours": 168,
+      "ingestQueueCapacity": 65536
+    },
+    "enablePrometheusMetrics": true,
+    "metricsPath": "/__kite/metrics",
+    "enableHealthEndpoints": true,
+    "healthEndpointPath": "/__kite/healthz",
+    "readyEndpointPath": "/__kite/readyz",
+    "accessLogFormat": "W3C"
+  },
+  "upstreams": [],
+  "tcpStreams": [],
+  "distributedState": {
+    "enabled": false,
+    "redisHost": "127.0.0.1",
+    "redisPort": 6379,
+    "keyPrefix": "kite:",
+    "connectTimeoutMilliseconds": 1500
+  },
+  "mesh": {
+    "mode": "Auto",
+    "frontDoorPorts": [
+      80,
+      443,
+      8080,
+      8443
+    ],
+    "autoDomainSuffix": ".localhost"
+  },
+  "edgePlugins": [],
+  "features": {
+    "inheritServerDefaults": false,
+    "defaultDocuments": [
+      "index.html",
+      "default.html",
+      "index.htm"
+    ],
+    "directoryBrowsing": false,
+    "compression": {
+      "enabled": true,
+      "minSizeBytes": 128,
+      "encodings": [
+        "zstd",
+        "br",
+        "gzip",
+        "deflate"
+      ],
+      "brotliLevel": 5,
+      "zstdLevel": 3,
+      "gzipLevel": 7
+    },
+    "caching": {
+      "enabled": true,
+      "defaultMaxAgeSeconds": 3600,
+      "maxCacheBodyBytes": 4194304,
+      "maxCacheSizeMegabytes": 500,
+      "flushGeneration": 1
+    },
+    "hsts": {
+      "enabled": false,
+      "maxAgeSeconds": 31536000,
+      "includeSubDomains": true,
+      "preload": false
+    },
+    "customHeaders": {},
+    "removeHeaders": [
+      "X-Powered-By"
+    ],
+    "stripServerHeader": true,
+    "w3CLoggingEnabled": true,
+    "urlRewrite": {
+      "enabled": true,
+      "rules": []
+    },
+    "redirectsAndErrors": {
+      "enforceTrailingSlash": false,
+      "permanentRedirect": true,
+      "errorMode": "PassThrough",
+      "customErrorPages": {}
+    },
+    "mimeMappings": {
+      "fallbackContentType": "application/octet-stream",
+      "customMappings": {
+        ".wasm": "application/wasm",
+        ".json": "application/json; charset=utf-8",
+        ".br": "application/brotli",
+        ".zst": "application/zstd",
+        ".svg": "image/svg\u002Bxml"
+      }
+    },
+    "cors": {
+      "enabled": false,
+      "allowedOrigins": [],
+      "allowedMethods": "GET, POST, PUT, DELETE, OPTIONS",
+      "allowedHeaders": "*",
+      "allowCredentials": false
+    },
+    "tlsPolicy": {
+      "enforceTls13": false,
+      "strictSni": true,
+      "redirectHttpToHttps": false,
+      "redirectHttpToHttpsStatusCode": 308,
+      "enableAcmeHttp01PassThrough": true,
+      "acme": {
+        "enabled": false,
+        "directoryUrl": "https://acme-v02.api.letsencrypt.org/directory",
+        "acceptTermsOfService": false,
+        "challengeType": "Http01",
+        "renewBeforeDays": 30,
+        "autoRenewCheckIntervalMinutes": 360,
+        "domains": []
+      },
+      "onDemandTls": {
+        "enabled": false,
+        "allowedHostSuffixes": [],
+        "cacheTtlSeconds": 300
+      },
+      "mtls": {
+        "clientCertificateMode": "None",
+        "trustedThumbprints": []
+      }
+    },
+    "authentication": {
+      "anonymousEnabled": true,
+      "jwtEnabled": false,
+      "jwtSigningAlgorithm": "HS256",
+      "apiKeyEnabled": false,
+      "apiKeyHeaderName": "X-API-Key",
+      "allowedApiKeys": [],
+      "basicAuthEnabled": false,
+      "basicAuthRealm": "Kite Restricted",
+      "basicAuthUsers": {}
+    },
+    "ipRestrictions": {
+      "enabled": false,
+      "allowUnmatched": true,
+      "denyStatusCode": 403,
+      "rules": []
+    },
+    "requestFiltering": {
+      "enabled": true,
+      "maxAllowedContentLength": 31457280,
+      "maxUrlLength": 4096,
+      "maxQueryStringLength": 2048,
+      "allowHighBitCharacters": true,
+      "allowDoubleEscaping": false,
+      "allowedVerbs": [
+        "GET",
+        "POST",
+        "PUT",
+        "DELETE",
+        "HEAD",
+        "OPTIONS",
+        "PATCH"
+      ],
+      "blockedExtensions": [
+        ".config",
+        ".env",
+        ".pfx",
+        ".key",
+        ".pdb"
+      ]
+    },
+    "failedRequestTracing": {
+      "enabled": true,
+      "statusCodeTrigger": "500-599",
+      "latencyCutoffMilliseconds": 3000,
+      "maxRetainedTraces": 50
+    },
+    "earlyHintsLinks": [],
+    "rateLimiting": {
+      "enabled": false,
+      "algorithm": "SlidingWindow",
+      "permitLimit": 100,
+      "windowSeconds": 10,
+      "segmentsPerWindow": 2,
+      "queueLimit": 0,
+      "partitionByHeader": "",
+      "retryAfterSeconds": 10
+    },
+    "spaFallback": {
+      "enabled": false,
+      "fallbackDocument": "/index.html",
+      "excludePrefixes": [
+        "/api",
+        "/assets",
+        "/.well-known",
+        "/__kite"
+      ]
+    },
+    "edgeWaf": {
+      "enabled": false,
+      "blockSqlInjection": true,
+      "blockXss": true,
+      "blockPathTraversal": true,
+      "inspectRequestBody": false,
+      "maxBodyInspectBytes": 65536,
+      "maxJsonDepth": 32,
+      "blockedUserAgents": [],
+      "customBlockedPatterns": []
+    },
+    "routes": [],
+    "forwardAuth": {
+      "enabled": false,
+      "endpointUrl": "",
+      "timeoutMilliseconds": 2000,
+      "copyRequestHeaders": [
+        "Authorization",
+        "Cookie",
+        "X-Forwarded-For",
+        "X-Forwarded-Host"
+      ],
+      "copyResponseHeaders": [
+        "X-Auth-User",
+        "X-Auth-Roles",
+        "X-Auth-Tenant"
+      ],
+      "failOpen": false
+    }
+  }
 }

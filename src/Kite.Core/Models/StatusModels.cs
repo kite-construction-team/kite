@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Kite.Core.Logging;
 
 namespace Kite.Core.Models;
 
@@ -72,6 +73,7 @@ public sealed class ServerStatus
     public List<string> ConfigurationErrors { get; set; } = [];
     public List<TelemetrySampleBucket> RecentSamples { get; set; } = [];
     public List<UpstreamClusterStatus> Upstreams { get; set; } = [];
+    public LogStoreEndpointDescriptor? LogStore { get; set; }
 }
 
 public sealed class TelemetrySampleBucket

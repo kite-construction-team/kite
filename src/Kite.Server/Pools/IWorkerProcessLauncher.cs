@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using Kite.Core.Ipc;
+using Kite.Core.Logging;
 using Kite.Core.Models;
 using Kite.Worker;
 
@@ -41,6 +42,23 @@ public interface IWorkerProcessLauncher
 /// </summary>
 public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
 {
+    private readonly IKiteLogSink? _logSink;
+    private readonly Func<LogStoreConfig>? _logConfigProvider;
+    private readonly Func<LogStoreEndpointDescriptor?>? _endpointProvider;
+    private readonly Func<string, string?>? _poolToAppResolver;
+
+    public RealWorkerProcessLauncher(
+        IKiteLogSink? logSink = null,
+        Func<LogStoreConfig>? logConfigProvider = null,
+        Func<LogStoreEndpointDescriptor?>? endpointProvider = null,
+        Func<string, string?>? poolToAppResolver = null)
+    {
+        _logSink = logSink;
+        _logConfigProvider = logConfigProvider;
+        _endpointProvider = endpointProvider;
+        _poolToAppResolver = poolToAppResolver;
+    }
+
     public async ValueTask<IWorkerInstance> LaunchWorkerAsync(
         ApplicationPoolConfig pool,
         SiteApplicationConfig? appConfig,
@@ -137,8 +155,46 @@ public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
                 psi.Environment["KITE_UNIX_SOCKET"] = unixSocketPath;
             }
 
+            string resolvedApp = _poolToAppResolver?.Invoke(pool.Id) ?? pool.Id;
+            LogStoreConfig logCfg = _logConfigProvider?.Invoke() ?? new LogStoreConfig();
+            LogStoreEndpointDescriptor? logEndpoint = _endpointProvider?.Invoke();
+            psi.Environment["KITE_LOG_APP"] = resolvedApp;
+            psi.Environment["KITE_LOG_POOL"] = pool.Id;
+            psi.Environment["KITE_LOG_WORKER"] = workerId;
+            if (logEndpoint is not null)
+            {
+                psi.Environment["KITE_LOG_URL"] = logEndpoint.HttpUrl;
+                psi.Environment["KITE_LOG_INGEST_URL"] = logEndpoint.IngestUrl;
+                psi.Environment["KITE_LOG_QUERY_URL"] = logEndpoint.QueryUrl;
+                psi.Environment["KITE_LOG_TAIL_URL"] = logEndpoint.TailUrl;
+                if (!string.IsNullOrEmpty(logEndpoint.UnixSocketPath))
+                {
+                    psi.Environment["KITE_LOG_SOCKET"] = logEndpoint.UnixSocketPath;
+                }
+                if (!string.IsNullOrEmpty(logCfg.BearerToken))
+                {
+                    psi.Environment["KITE_LOG_TOKEN"] = logCfg.BearerToken;
+                }
+                if (!psi.Environment.ContainsKey("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") &&
+                    !psi.Environment.ContainsKey("OTEL_EXPORTER_OTLP_ENDPOINT"))
+                {
+                    psi.Environment["OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"] = logEndpoint.OtlpLogsUrl;
+                }
+            }
+
             Process proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start process '{appConfig.Executable}'.");
-            var instance = new ExternalProcessWorkerInstance(workerId, proc, transportUrl, unixSocketPath, mode, startedAtUtc, gcEnv);
+            var instance = new ExternalProcessWorkerInstance(
+                workerId,
+                proc,
+                transportUrl,
+                unixSocketPath,
+                mode,
+                startedAtUtc,
+                gcEnv,
+                _logSink,
+                _logConfigProvider,
+                resolvedApp,
+                pool.Id);
             await instance.ProbeReadinessAsync(ct).ConfigureAwait(false);
             return instance;
         }
@@ -241,6 +297,11 @@ public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
         private readonly Process _process;
         private readonly string? _unixSocketPath;
         private readonly ConcurrentQueue<string> _outputRing = new();
+        private readonly IKiteLogSink? _logSink;
+        private readonly Func<LogStoreConfig>? _logConfigProvider;
+        private readonly string _appId;
+        private readonly string _poolId;
+        private readonly int _pid;
 
         public ExternalProcessWorkerInstance(
             string workerId,
@@ -249,7 +310,11 @@ public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
             string? unixSocketPath,
             WorkloadHostingMode mode,
             DateTimeOffset startedAtUtc,
-            IReadOnlyDictionary<string, string> gcEnv)
+            IReadOnlyDictionary<string, string> gcEnv,
+            IKiteLogSink? logSink = null,
+            Func<LogStoreConfig>? logConfigProvider = null,
+            string? appId = null,
+            string? poolId = null)
         {
             WorkerId = workerId;
             _process = process;
@@ -258,6 +323,13 @@ public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
             HostingMode = mode;
             StartedAtUtc = startedAtUtc;
             InjectedGcEnvironment = gcEnv;
+            _logSink = logSink;
+            _logConfigProvider = logConfigProvider;
+            _appId = appId ?? "default-site";
+            _poolId = poolId ?? "default-pool";
+            int capturedPid = 0;
+            try { capturedPid = process.Id; } catch { }
+            _pid = capturedPid;
 
             _process.EnableRaisingEvents = true;
             _process.OutputDataReceived += (_, e) => AppendLine("OUT", e.Data);
@@ -278,6 +350,25 @@ public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
             while (_outputRing.Count > MaxLogLines)
             {
                 _outputRing.TryDequeue(out _);
+            }
+
+            if (_logSink is not null)
+            {
+                LogStoreConfig cfg = _logConfigProvider?.Invoke() ?? new LogStoreConfig();
+                if (cfg.Enabled && cfg.CaptureWorkerStdio)
+                {
+                    bool isStdErr = stream == "ERR";
+                    LogIngestItem item = LogLineParser.ParseWorkerStdioLine(
+                        line,
+                        isStdErr,
+                        cfg.ParseJsonStdioLines,
+                        _appId,
+                        _poolId,
+                        WorkerId,
+                        _pid,
+                        DateTimeOffset.UtcNow.UtcTicks);
+                    _logSink.TryIngest(in item);
+                }
             }
         }
 

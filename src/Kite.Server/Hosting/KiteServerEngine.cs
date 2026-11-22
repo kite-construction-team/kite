@@ -4,13 +4,16 @@ using System.Net;
 using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using Kite.Core.Logging;
 using Kite.Core.Models;
 using Kite.Core.Routing;
 using Kite.Core.Serialization;
 using Kite.Core.Storage;
 using Kite.Server.HttpModules;
+using Kite.Server.LogStore;
 using Kite.Server.Observability;
 using Kite.Server.Pipeline;
 using Kite.Server.Plugins;
@@ -46,10 +49,13 @@ public sealed class KiteServerEngine : IAsyncDisposable
     private readonly UpstreamClusterManager _upstreamManager;
     private readonly L4StreamListenerManager _l4StreamManager = new();
     private readonly OtlpHttpJsonExporter _otlpExporter = new();
+    private readonly Lazy<KiteLogStoreService> _logStoreServiceLazy;
+    private readonly IKiteLogSink _logSink;
     private readonly EdgePluginHost _pluginHost = new();
     private readonly EdgeMeshCoordinator _meshCoordinator;
     private RedisRespClient? _redisState;
     private readonly ConcurrentDictionary<string, ApplicationPoolSupervisor> _pools = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _poolToPrimarySiteId = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _pendingW3CLogs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> _pendingJsonLogs = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<FrebTraceRecord> _pendingFrebTraces = new();
@@ -79,13 +85,22 @@ public sealed class KiteServerEngine : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(layout);
         _layout = layout;
         _timeProvider = timeProvider ?? TimeProvider.System;
-        _workerLauncher = workerLauncher ?? new RealWorkerProcessLauncher();
         _enableKestrelListeners = enableKestrelListeners;
         _startedAtUtc = _timeProvider.GetUtcNow();
-        _meshCoordinator = new EdgeMeshCoordinator(layout, _startedAtUtc, enableKestrelListeners, meshModeOverride, registryDirectoryOverride);
-
         _configMonitor = new FileSystemConfigMonitor(_layout, _timeProvider);
         _configMonitor.SnapshotChanged += OnConfigurationSnapshotChangedAsync;
+        _logStoreServiceLazy = new Lazy<KiteLogStoreService>(() => new KiteLogStoreService(
+            layout,
+            config: null,
+            timeProvider: _timeProvider,
+            writeStatusDescriptor: enableKestrelListeners));
+        _logSink = new DeferredLogSink(_logStoreServiceLazy, () => _configMonitor.CurrentSnapshot.Server.Observability.LogStore);
+        _workerLauncher = workerLauncher ?? new RealWorkerProcessLauncher(
+            _logSink,
+            () => _configMonitor.CurrentSnapshot.Server.Observability.LogStore,
+            () => _logStoreServiceLazy.IsValueCreated ? _logStoreServiceLazy.Value.EndpointDescriptor : null,
+            poolId => _poolToPrimarySiteId.TryGetValue(poolId, out string? siteId) ? siteId : poolId);
+        _meshCoordinator = new EdgeMeshCoordinator(layout, _startedAtUtc, enableKestrelListeners, meshModeOverride, registryDirectoryOverride);
         _acmeManager = new AcmeCertificateManager(_layout, _certificateProvider, timeProvider: _timeProvider);
         _upstreamManager = new UpstreamClusterManager(_timeProvider);
 
@@ -103,7 +118,12 @@ public sealed class KiteServerEngine : IAsyncDisposable
             _meshCoordinator.ResolvePeerTarget);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask ReconcileLogStoreInternalAsync(LogStoreConfig cfg, CancellationToken ct) =>
+        LogStoreService.ReconcileConfigAsync(cfg, ct, allowHttpListener: _enableKestrelListeners);
+
     public AcmeCertificateManager AcmeManager => _acmeManager;
+    public KiteLogStoreService LogStoreService => _logStoreServiceLazy.Value;
 
     public KiteHomeLayout Layout => _layout;
     public FileSystemConfigMonitor ConfigMonitor => _configMonitor;
@@ -150,6 +170,16 @@ public sealed class KiteServerEngine : IAsyncDisposable
         await _reconcileLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            // 0. Ensure Log Store Service is active BEFORE launching hosted worker processes so KITE_LOG_* env vars are populated
+            if (_enableKestrelListeners)
+            {
+                await ReconcileLogStoreInternalAsync(snapshot.Server.Observability.LogStore, ct).ConfigureAwait(false);
+            }
+            else if (_logStoreServiceLazy.IsValueCreated)
+            {
+                _logStoreServiceLazy.Value.Engine.UpdateConfig(snapshot.Server.Observability.LogStore);
+            }
+
             // Map primary SiteApplicationConfig per pool so pools know what executable/DLL to run.
             // Prefer dynamic workloads (KiteWorkerIpc / OutOfProcessProxy) over StaticOnly when a pool serves both.
             var primaryAppByPool = new Dictionary<string, SiteApplicationConfig>(StringComparer.OrdinalIgnoreCase);
@@ -161,6 +191,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
                         existing.HostingMode == WorkloadHostingMode.StaticOnly)
                     {
                         primaryAppByPool[site.RootApplication.PoolId] = site.RootApplication;
+                        _poolToPrimarySiteId[site.RootApplication.PoolId] = site.Id;
                     }
                 }
                 foreach (SiteApplicationConfig nested in site.NestedApplications)
@@ -171,6 +202,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
                             existing.HostingMode == WorkloadHostingMode.StaticOnly)
                         {
                             primaryAppByPool[nested.PoolId] = nested;
+                            _poolToPrimarySiteId[nested.PoolId] = site.Id;
                         }
                     }
                 }
@@ -183,7 +215,12 @@ public sealed class KiteServerEngine : IAsyncDisposable
                 primaryAppByPool.TryGetValue(poolId, out SiteApplicationConfig? primaryApp);
                 if (!_pools.TryGetValue(poolId, out ApplicationPoolSupervisor? supervisor))
                 {
-                    supervisor = new ApplicationPoolSupervisor(poolCfg, _workerLauncher, _timeProvider);
+                    supervisor = new ApplicationPoolSupervisor(
+                        poolCfg,
+                        _workerLauncher,
+                        _timeProvider,
+                        _logSink,
+                        () => _poolToPrimarySiteId.TryGetValue(poolId, out string? sid) ? sid : poolId);
                     _pools[poolId] = supervisor;
                 }
 
@@ -411,7 +448,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
             ActiveBindings = activeBindingStrings,
             ConfigurationErrors = routeTable.BindingConflicts.ToList(),
             RecentSamples = recentHistory,
-            Upstreams = _upstreamManager.CaptureStatusSnapshot()
+            Upstreams = _upstreamManager.CaptureStatusSnapshot(),
+            LogStore = _logStoreServiceLazy.IsValueCreated ? _logStoreServiceLazy.Value.EndpointDescriptor : null
         };
 
         await AtomicJsonStore.WriteAtomicAsync(
@@ -903,11 +941,60 @@ public sealed class KiteServerEngine : IAsyncDisposable
     {
         ConcurrentQueue<string> queue = _pendingJsonLogs.GetOrAdd(siteId, static _ => new ConcurrentQueue<string>());
         queue.Enqueue(line);
+
+        LogStoreConfig logCfg = _configMonitor.CurrentSnapshot.Server.Observability.LogStore;
+        if (logCfg.Enabled && logCfg.CaptureAllAccessLogs && !string.IsNullOrWhiteSpace(line))
+        {
+            if (LogLineParser.TryParseJsonObject(
+                System.Text.Encoding.UTF8.GetBytes(line),
+                KiteLogLevel.Info,
+                KiteLogStreamKind.Access,
+                siteId,
+                "edge",
+                "kestrel",
+                Environment.ProcessId,
+                _timeProvider.GetUtcNow().UtcTicks,
+                out LogIngestItem parsed))
+            {
+                _logSink.TryIngest(in parsed);
+            }
+        }
     }
 
     private void EnqueueFrebTrace(FrebTraceRecord trace)
     {
         _pendingFrebTraces.Enqueue(trace);
+
+        LogStoreConfig logCfg = _configMonitor.CurrentSnapshot.Server.Observability.LogStore;
+        if (logCfg.Enabled && logCfg.CaptureEdgeErrors)
+        {
+            KiteLogLevel lvl = trace.StatusCode >= 500 || !string.IsNullOrWhiteSpace(trace.ExceptionMessage)
+                ? KiteLogLevel.Error
+                : KiteLogLevel.Warning;
+            string msg = !string.IsNullOrWhiteSpace(trace.ExceptionMessage)
+                ? $"{trace.Method} {trace.Path} -> {trace.StatusCode} ({trace.TotalDurationMs:F1}ms): {trace.ExceptionMessage}"
+                : $"{trace.Method} {trace.Path} -> {trace.StatusCode} ({trace.TotalDurationMs:F1}ms) [{trace.TriggerReason}]";
+            var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["method"] = trace.Method,
+                ["path"] = trace.Path,
+                ["statusCode"] = trace.StatusCode.ToString(),
+                ["durationMs"] = trace.TotalDurationMs.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)
+            };
+            var item = new LogIngestItem(
+                trace.TimestampUtc.UtcTicks,
+                lvl,
+                KiteLogStreamKind.Access,
+                trace.SiteId,
+                "edge",
+                "kestrel",
+                Environment.ProcessId,
+                trace.TraceId,
+                null,
+                msg,
+                attrs);
+            _logSink.TryIngest(in item);
+        }
     }
 
     private async ValueTask FlushFrebTracesAsync(ConfigSnapshot snapshot, CancellationToken ct)
@@ -1029,6 +1116,10 @@ public sealed class KiteServerEngine : IAsyncDisposable
         _pipeline.Dispose();
         await _l4StreamManager.DisposeAsync().ConfigureAwait(false);
         await _otlpExporter.DisposeAsync().ConfigureAwait(false);
+        if (_logStoreServiceLazy.IsValueCreated)
+        {
+            await _logStoreServiceLazy.Value.DisposeAsync().ConfigureAwait(false);
+        }
         _pluginHost.Dispose();
         _redisState?.Dispose();
         _upstreamManager.Dispose();
@@ -1038,5 +1129,22 @@ public sealed class KiteServerEngine : IAsyncDisposable
         _homeLock?.Dispose();
         _homeLock = null;
         _reconcileLock.Dispose();
+    }
+
+    private sealed class DeferredLogSink(
+        Lazy<KiteLogStoreService> lazyService,
+        Func<LogStoreConfig> configProvider) : IKiteLogSink
+    {
+        public bool TryIngest(in LogIngestItem item)
+        {
+            KiteLogStoreService svc = lazyService.Value;
+            KiteLogStoreEngine engine = svc.Engine;
+            if (!engine.IsStarted)
+            {
+                engine.UpdateConfig(configProvider());
+                engine.StartAsync().AsTask().GetAwaiter().GetResult();
+            }
+            return engine.TryIngest(in item);
+        }
     }
 }

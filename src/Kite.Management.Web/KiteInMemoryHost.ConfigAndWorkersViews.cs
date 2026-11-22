@@ -2135,6 +2135,7 @@ public sealed partial class KiteInMemoryHost
                                         </form>
                                         <button type="button" onclick="openThreadInspector({currentIdx}, '{EncJs(p.Config.Name)}')" class="px-2 py-1 rounded bg-surface-container-high text-secondary font-label-code-sm" title="Inspect Threads">🧬 Threads</button>
                                         <button type="button" onclick="openStdoutModal({currentIdx}, '{EncJs(p.Config.Name)}')" class="px-2 py-1 rounded bg-surface-container-high text-primary-container font-label-code-sm" title="View Live Stdout/Stderr">📜 Stdout</button>
+                                        <a href="/?scope=logs&worker={Uri.EscapeDataString(w.WorkerId)}&pool={Uri.EscapeDataString(p.Config.Id)}" class="px-2 py-1 rounded bg-surface-container-high text-primary font-label-code-sm" title="Open Persistent Logs in Log Store">Logs ↗</a>
                                         <form method="post" action="/actions/worker-kill" style="display:inline;">
                                             <input type="hidden" name="processId" value="{w.ProcessId}" />
                                             <input type="hidden" name="poolId" value="{Enc(p.Config.Id)}" />
@@ -2168,6 +2169,7 @@ public sealed partial class KiteInMemoryHost
                         <button type="button" id="latency-toggle" onclick="toggleLatencyFilter()" class="px-2 py-1 rounded bg-surface-container-lowest text-on-surface-variant font-label-code-sm">Latency &gt; 500ms</button>
                     </div>
                     <div class="flex items-center gap-space-sm font-label-code-sm">
+                        <a href="/?scope=logs" class="cyber-btn-secondary px-2.5 py-1 rounded">Log Store Explorer ↗</a>
                         <button type="button" onclick="clearLiveConsole()" class="cyber-btn-secondary px-2 py-1 rounded">Clear Console</button>
                         <a href="/?scope=workers" class="cyber-btn-primary px-2.5 py-1 rounded">↻ Refresh Stream</a>
                     </div>
@@ -2324,13 +2326,24 @@ public sealed partial class KiteInMemoryHost
                 function openStdoutModal(idx, poolName) {
                     const w = KITE_WORKERS[idx];
                     if (!w) return;
-                    document.getElementById('stdout-modal-title').innerText = 'Worker Stdout/Stderr - ' + w.workerId + ' (PID ' + w.processId + ')';
-                    document.getElementById('stdout-modal-subtitle').innerText = poolName + ' • Restarts: ' + (w.restartCount || 0);
+                    document.getElementById('stdout-modal-title').innerText = 'Worker Logs - ' + w.workerId + ' (PID ' + w.processId + ')';
+                    document.getElementById('stdout-modal-subtitle').innerText = poolName + ' • Restarts: ' + (w.restartCount || 0) + ' • Indexed Log Store + Ring Buffer';
                     const lines = w.recentOutputLines || [];
-                    document.getElementById('stdout-modal-body').innerText = lines.length > 0
+                    const bodyEl = document.getElementById('stdout-modal-body');
+                    bodyEl.innerText = lines.length > 0
                         ? lines.join('\n')
-                        : 'No stdout/stderr output lines captured (in-process worker or quiet child process).';
+                        : 'Querying Kite Log Store...';
                     toggleModal('stdout-modal', true);
+                    fetch('/api/logs/query?worker=' + encodeURIComponent(w.workerId) + '&limit=120')
+                        .then(r => r.ok ? r.json() : null)
+                        .then(data => {
+                            if (data && data.records && data.records.length > 0) {
+                                bodyEl.innerText = data.records.slice().reverse().map(r => `[${r.timestampUtc}] [${String(r.level).toUpperCase()}] ${r.message}`).join('\n');
+                            } else if (lines.length === 0) {
+                                bodyEl.innerText = 'No stdout/stderr output lines captured yet.';
+                            }
+                        })
+                        .catch(() => {});
                 }
 
                 function openThreadInspector(idx, poolName) {

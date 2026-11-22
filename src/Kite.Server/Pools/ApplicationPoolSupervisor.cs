@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
 using Kite.Core.Ipc;
+using Kite.Core.Logging;
 using Kite.Core.Memory;
 using Kite.Core.Models;
 using Microsoft.AspNetCore.Http;
@@ -29,6 +30,8 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
 {
     private readonly IWorkerProcessLauncher _launcher;
     private readonly TimeProvider _timeProvider;
+    private readonly IKiteLogSink? _logSink;
+    private readonly Func<string?>? _appIdResolver;
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly List<ManagedWorkerSlot> _activeSlots = [];
     private readonly List<ManagedWorkerSlot> _drainingSlots = [];
@@ -55,13 +58,17 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
     public ApplicationPoolSupervisor(
         ApplicationPoolConfig config,
         IWorkerProcessLauncher launcher,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IKiteLogSink? logSink = null,
+        Func<string?>? appIdResolver = null)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(launcher);
         _config = config;
         _launcher = launcher;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _logSink = logSink;
+        _appIdResolver = appIdResolver;
         _appliedRecycleVersion = config.RecycleVersion;
         _lastPrimaryWorkerCount = config.ProcessModel.WorkerCount;
         _lastActivityUtc = _timeProvider.GetUtcNow();
@@ -595,11 +602,38 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
             var slot = new ManagedWorkerSlot(instance);
             instance.Exited += OnWorkerExitedUnexpectedly;
             _activeSlots.Add(slot);
+            if (instance.HostingMode != WorkloadHostingMode.StaticOnly)
+            {
+                EmitPoolLifecycleLog(KiteLogLevel.Info, instance.WorkerId, instance.ProcessId,
+                    $"Worker started (mode={instance.HostingMode}, transport={instance.TransportAddress})");
+            }
         }
 
         Interlocked.Exchange(ref _generationRequestsServed, 0);
         _lastActivityUtc = _timeProvider.GetUtcNow();
         _actualState = RuntimeResourceState.Started;
+    }
+
+    private void EmitPoolLifecycleLog(KiteLogLevel level, string workerId, int pid, string message)
+    {
+        if (_logSink is null)
+        {
+            return;
+        }
+
+        string app = _appIdResolver?.Invoke() ?? _config.Id;
+        var item = new LogIngestItem(
+            _timeProvider.GetUtcNow().UtcTicks,
+            level,
+            KiteLogStreamKind.System,
+            app,
+            _config.Id,
+            workerId,
+            pid,
+            null,
+            null,
+            message);
+        _logSink.TryIngest(in item);
     }
 
     private async ValueTask PerformRecycleInternalAsync(CancellationToken ct)
@@ -685,6 +719,8 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
             }
 
             _activeSlots.Remove(slot);
+            EmitPoolLifecycleLog(KiteLogLevel.Error, crashedWorker.WorkerId, crashedWorker.ProcessId,
+                $"Worker '{crashedWorker.WorkerId}' (PID {crashedWorker.ProcessId}) exited unexpectedly.");
             await DisposeSlotSafeAsync(slot).ConfigureAwait(false);
 
             DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -701,6 +737,7 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
             {
                 _actualState = RuntimeResourceState.RapidFailTripped;
                 _lastError = $"Rapid-Fail Protection tripped: {_crashTimestamps.Count} worker crashes within {_config.RapidFailProtection.IntervalMinutes} minutes.";
+                EmitPoolLifecycleLog(KiteLogLevel.Fatal, crashedWorker.WorkerId, crashedWorker.ProcessId, _lastError);
                 await StopAllWorkersInternalAsync().ConfigureAwait(false);
                 return;
             }
@@ -860,7 +897,9 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
                     FileName = sc.Executable,
                     Arguments = sc.Arguments ?? string.Empty,
                     UseShellExecute = false,
-                    CreateNoWindow = true
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = _logSink is not null,
+                    RedirectStandardError = _logSink is not null
                 };
                 foreach (KeyValuePair<string, string> kv in sc.EnvironmentVariables)
                 {
@@ -869,6 +908,33 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
                 Process? p = Process.Start(psi);
                 if (p is not null)
                 {
+                    if (_logSink is not null)
+                    {
+                        string sidecarId = $"sidecar:{sc.Id}";
+                        string app = _appIdResolver?.Invoke() ?? cfg.Id;
+                        int spid = 0;
+                        try { spid = p.Id; } catch { }
+                        p.OutputDataReceived += (_, e) =>
+                        {
+                            if (!string.IsNullOrEmpty(e.Data))
+                            {
+                                LogIngestItem item = LogLineParser.ParseWorkerStdioLine(
+                                    e.Data, isStdErr: false, parseJsonLines: true, app, cfg.Id, sidecarId, spid, DateTimeOffset.UtcNow.UtcTicks);
+                                _logSink.TryIngest(in item);
+                            }
+                        };
+                        p.ErrorDataReceived += (_, e) =>
+                        {
+                            if (!string.IsNullOrEmpty(e.Data))
+                            {
+                                LogIngestItem item = LogLineParser.ParseWorkerStdioLine(
+                                    e.Data, isStdErr: true, parseJsonLines: true, app, cfg.Id, sidecarId, spid, DateTimeOffset.UtcNow.UtcTicks);
+                                _logSink.TryIngest(in item);
+                            }
+                        };
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
+                    }
                     _sidecarProcesses.Add(p);
                 }
             }
