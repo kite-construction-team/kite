@@ -61,6 +61,7 @@ public sealed class KiteHomeLayout
 
     public string ServerConfigPath => Path.Combine(ConfigDirectory, "server.json");
     public string ServerStatusPath => Path.Combine(StateDirectory, "server.status.json");
+    public string ServerStopSignalPath => Path.Combine(StateDirectory, "server.stop");
     public string LogStoreStatusPath => Path.Combine(StateDirectory, "logstore.json");
     public string ServerLockPath => Path.Combine(StateDirectory, "server.lock");
 

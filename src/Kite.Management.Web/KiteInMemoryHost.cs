@@ -52,7 +52,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.2.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.3.0";
     }
 
     public void SwitchWorkspace(string kiteHomePath)

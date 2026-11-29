@@ -11,11 +11,15 @@ using Xunit;
 
 namespace Kite.IntegrationTests;
 
+[CollectionDefinition("ChromiumDesktopE2E", DisableParallelization = true)]
+public sealed class ChromiumDesktopE2ECollection;
+
 /// <summary>
 /// End-to-End (E2E) test suite driving the real Chromium engine (<see cref="CoreWebView2"/>)
 /// inside <see cref="KiteMainForm"/> against the zero-port <see cref="WebView2InMemoryBridge"/>
 /// and the <see cref="KiteServerEngine"/> filesystem control plane.
 /// </summary>
+[Collection("ChromiumDesktopE2E")]
 public sealed class ChromiumDesktopE2ETests
 {
     [Fact]

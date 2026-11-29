@@ -442,6 +442,68 @@ public sealed class Milestone3IntegrationAndCliTests
         }
     }
 
+    [Fact]
+    public async Task KiteServiceCli_GeneratesDryRunDefinitions_AndEngineRespondsToStopSignal()
+    {
+        string tempHome = Path.Combine(Path.GetTempPath(), $"kite-service-test-{Guid.NewGuid():N}");
+        try
+        {
+            // 1. Windows sc.exe dry-run
+            using var winOut = new StringWriter();
+            using var winErr = new StringWriter();
+            int winExit = await KiteCliRunner.ExecuteAsync(
+                ["service", "install", "--platform", "windows", "--name", "KiteEdge", "--home", tempHome, "--admin-port", "9090", "--admin-basic", "admin:secret", "--dry-run"],
+                winOut, winErr);
+            Assert.Equal(0, winExit);
+            string winText = winOut.ToString();
+            Assert.Contains("sc.exe create \"KiteEdge\"", winText);
+            Assert.Contains("run --home", winText);
+            Assert.Contains("--admin-port 9090", winText);
+            Assert.Contains("--admin-basic", winText);
+            Assert.Contains("sc.exe failure \"KiteEdge\"", winText);
+
+            // 2. Linux systemd Type=notify dry-run
+            using var linOut = new StringWriter();
+            using var linErr = new StringWriter();
+            int linExit = await KiteCliRunner.ExecuteAsync(
+                ["service", "install", "--platform", "linux", "--name", "kite", "--home", tempHome, "--dry-run"],
+                linOut, linErr);
+            Assert.Equal(0, linExit);
+            string linText = linOut.ToString();
+            Assert.Contains("Type=notify", linText);
+            Assert.Contains("run --home", linText);
+            Assert.Contains("AmbientCapabilities=CAP_NET_BIND_SERVICE", linText);
+            Assert.Contains($"Environment=KITE_HOME={Path.GetFullPath(tempHome)}", linText);
+
+            // 3. macOS launchd plist dry-run
+            using var macOut = new StringWriter();
+            using var macErr = new StringWriter();
+            int macExit = await KiteCliRunner.ExecuteAsync(
+                ["service", "install", "--platform", "macos", "--name", "kite", "--home", tempHome, "--dry-run"],
+                macOut, macErr);
+            Assert.Equal(0, macExit);
+            string macText = macOut.ToString();
+            Assert.Contains("<string>dev.kite.kite</string>", macText);
+            Assert.Contains("<key>KeepAlive</key>", macText);
+
+            // 4. Graceful server.stop signal triggers KiteServerEngine.StopRequested
+            var layout = new KiteHomeLayout(tempHome);
+            await using var engine = new KiteServerEngine(layout, enableKestrelListeners: false, meshModeOverride: MeshMode.Disabled);
+            var stopTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            engine.StopRequested += () => stopTcs.TrySetResult(true);
+            await engine.StartAsync(seedDefaultsIfEmpty: true);
+
+            Directory.CreateDirectory(layout.StateDirectory);
+            await File.WriteAllTextAsync(layout.ServerStopSignalPath, "stop\n");
+            bool signaled = await Task.WhenAny(stopTcs.Task, Task.Delay(TimeSpan.FromSeconds(5))) == stopTcs.Task;
+            Assert.True(signaled);
+        }
+        finally
+        {
+            try { Directory.Delete(tempHome, true); } catch { }
+        }
+    }
+
     private static async Task PostFormAsync(KiteInMemoryHost host, string path, string formUrlEncoded)
     {
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes(formUrlEncoded));

@@ -71,8 +71,12 @@ public sealed class KiteServerEngine : IAsyncDisposable
     private HashSet<string> _boundEndpointsSignature = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyDictionary<int, int> _activePortRemaps = new Dictionary<int, int>();
     private ITimer? _maintenanceAndStateTimer;
+    private FileSystemWatcher? _stopSignalWatcher;
+    private int _stopRequestedRaised;
     private bool _enableKestrelListeners;
     private bool _disposed;
+
+    public event Action? StopRequested;
 
     public KiteServerEngine(
         KiteHomeLayout layout,
@@ -148,6 +152,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
         try
         {
             ConfigSnapshot initial = await _configMonitor.InitializeAndStartAsync(seedDefaultsIfEmpty, ct).ConfigureAwait(false);
+            try { File.Delete(_layout.ServerStopSignalPath); } catch { }
+            StartStopSignalWatcher();
             await ApplySnapshotAsync(initial, ct).ConfigureAwait(false);
             await PublishStateSnapshotsAsync(ct).ConfigureAwait(false);
 
@@ -474,6 +480,12 @@ public sealed class KiteServerEngine : IAsyncDisposable
     {
         if (_disposed)
         {
+            return;
+        }
+
+        if (File.Exists(_layout.ServerStopSignalPath))
+        {
+            RaiseStopRequested();
             return;
         }
 
@@ -1092,6 +1104,13 @@ public sealed class KiteServerEngine : IAsyncDisposable
         }
 
         _disposed = true;
+        if (_stopSignalWatcher is not null)
+        {
+            _stopSignalWatcher.EnableRaisingEvents = false;
+            _stopSignalWatcher.Dispose();
+            _stopSignalWatcher = null;
+        }
+        try { File.Delete(_layout.ServerStopSignalPath); } catch { }
         if (_maintenanceAndStateTimer is not null)
         {
             await _maintenanceAndStateTimer.DisposeAsync().ConfigureAwait(false);
@@ -1129,6 +1148,35 @@ public sealed class KiteServerEngine : IAsyncDisposable
         _homeLock?.Dispose();
         _homeLock = null;
         _reconcileLock.Dispose();
+    }
+
+    private void StartStopSignalWatcher()
+    {
+        try
+        {
+            Directory.CreateDirectory(_layout.StateDirectory);
+            var watcher = new FileSystemWatcher(_layout.StateDirectory, "server.stop")
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.CreationTime,
+                IncludeSubdirectories = false,
+                EnableRaisingEvents = true
+            };
+            watcher.Created += (_, _) => RaiseStopRequested();
+            watcher.Changed += (_, _) => RaiseStopRequested();
+            _stopSignalWatcher = watcher;
+        }
+        catch
+        {
+            // Maintenance timer polling acts as fallback if watcher creation fails
+        }
+    }
+
+    private void RaiseStopRequested()
+    {
+        if (!_disposed && Interlocked.Exchange(ref _stopRequestedRaised, 1) == 0)
+        {
+            StopRequested?.Invoke();
+        }
     }
 
     private sealed class DeferredLogSink(

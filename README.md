@@ -10,6 +10,7 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+- [Installing & Running as a Service](#installing--running-as-a-service)
 - [Core Concepts (`KITE_HOME`, Sites vs. Pools, Hot Reload)](#core-concepts)
 - [Static Files, Caching, Compression & SPAs](#static-files-caching-compression--spas)
 - [Dynamic Apps, Worker Pools & API Gateway](#dynamic-apps-worker-pools--api-gateway)
@@ -27,24 +28,24 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 Release archives are self-contained and bundle both **`kite`** (the CLI) and **`kite-server`** (`Kite.Server`). You do not need a `.NET 10` runtime installed on the target machine.
 
 ### Windows
-- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.2.0)):
+- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.3.0)):
   ```powershell
   winget install KiteConstructionTeam.Kite
   ```
-- **Chocolatey** ([package](./packaging/chocolatey/kite.nuspec)):
-  ```powershell
-  choco install kite
-  ```
+- **Portable `.zip` archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
+  Download `kite-v1.3.0-win-x64.zip` (or `kite-v1.3.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
 
 ### macOS
-- **Homebrew** ([formula](./packaging/homebrew/Formula/kite.rb)):
+- **Release archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
   ```bash
-  brew install kite-construction-team/tap/kite
+  # Apple Silicon (swap osx-arm64 for osx-x64 on Intel Macs)
+  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.3.0/kite-v1.3.0-osx-arm64.tar.gz
+  mkdir -p ~/.local/share/kite/app ~/.local/bin
+  tar -xzf kite-v1.3.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
+  ln -sf ~/.local/share/kite/app/kite ~/.local/bin/kite
+  ln -sf ~/.local/share/kite/app/Kite.Server ~/.local/bin/kite-server
   ```
-  To run Kite as a background `launchd` service (`KITE_HOME=$(brew --prefix)/var/kite`):
-  ```bash
-  brew services start kite
-  ```
+  *(If you downloaded the tarball in a browser instead of `curl`, clear macOS Gatekeeper quarantine once with `xattr -dr com.apple.quarantine ~/.local/share/kite/app`.)*
 
 ### Linux
 - **Install script** ([`scripts/install.sh`](./scripts/install.sh)):
@@ -91,7 +92,7 @@ kite run --home ./kite-data --admin-port 9090 --admin-basic "admin:change-me"
 ```
 Open `http://127.0.0.1:9090` in any browser (or forward it over SSH via `ssh -L 9090:127.0.0.1:9090 user@server`). Entering your credentials in the browser prompt—or signing in through the web login form at `/__kite/admin/login` (which also accepts `--admin-token`)—sets an `HttpOnly` session cookie so CSS, live telemetry, and form actions authenticate automatically.
 
-You can also persist the headless Studio settings inside `config/server.json` (so `kite run` / `systemd` / `brew services` starts it automatically) or launch it standalone against an existing `KITE_HOME` via `kite admin`:
+You can also persist the headless Studio settings inside `config/server.json` (so `kite run` or an OS service starts it automatically) or launch it standalone against an existing `KITE_HOME` via `kite admin`:
 ```json
 "adminUi": {
   "enabled": true,
@@ -121,6 +122,66 @@ To test the Node.js or Python sample locally, copy its `kite.pool.json` into `<K
 
 ---
 
+## Installing & Running as a Service
+
+Both `kite run` and `Kite.Server` (`kite-server`) integrate directly with the host OS service manager—no third-party service wrapper (like NSSM or `nohup`) is required. Use `kite service` to register, start, stop, restart, inspect, or remove the background service.
+
+> [!TIP]
+> Always pass `--home <path>` explicitly when running `kite service install` (and when running CLI commands like `kite validate` or `kite logs` from an interactive user account against a system service) so user shells and service accounts agree on the exact same `KITE_HOME`.
+
+### Windows (Service Control Manager)
+Kite uses `Microsoft.Extensions.Hosting.WindowsServices` (`AddWindowsService()`) to report start/stop state directly to the Windows Service Control Manager.
+
+Open an **elevated (Administrator) PowerShell** window to register and start the `Kite` service (`KITE_HOME` defaults to `%ProgramData%\Kite\kite-data` under `LocalSystem`, with automatic boot startup and 5-second crash recovery):
+```powershell
+# Register the service (optionally enabling loopback Web Studio on 127.0.0.1:9090)
+kite service install --home C:\ProgramData\Kite\kite-data --admin-port 9090 --admin-basic "admin:change-me"
+kite service start
+kite service status
+
+# Lifecycle management
+kite service restart
+kite service stop
+kite service uninstall
+```
+Pass `--name <ServiceName>` if you run multiple named services on the same Windows host, or `--engine-only` to register `Kite.Server.exe` directly without the `kite run` CLI host.
+
+### Linux (`systemd` `Type=notify`)
+On Linux, Kite speaks the native `systemd` `$NOTIFY_SOCKET` protocol (`READY=1` only after Kestrel bindings and worker pools are online, and `STOPPING=1` on graceful drain).
+
+- **Option 1 — System install script**: [`scripts/install.sh`](./scripts/install.sh) `--with-systemd --grant-low-ports` creates a dedicated `kite` user, `/var/lib/kite`, `/etc/systemd/system/kite.service`, and `CAP_NET_BIND_SERVICE` file capabilities so Kite binds `:80` and `:443` without running as `root`:
+  ```bash
+  sudo systemctl status kite
+  sudo journalctl -u kite -f
+  ```
+- **Option 2 — From an existing `kite` binary**: Generate and enable `/etc/systemd/system/kite.service` (`LimitNOFILE=1048576`, `AmbientCapabilities=CAP_NET_BIND_SERVICE`, `Restart=on-failure`) directly:
+  ```bash
+  sudo kite service install --home /var/lib/kite --user kite --admin-port 9090 --admin-basic "admin:change-me"
+  sudo kite service start
+  sudo kite service status
+  ```
+
+### macOS (`launchd`)
+On macOS, `kite service install` writes a `RunAtLoad` + `KeepAlive` LaunchAgent plist to `~/Library/LaunchAgents/dev.kite.kite.plist` (routing service stdout/stderr to `<KITE_HOME>/logs/server/kite-service.{out,err}.log`) and loads it via `launchctl`:
+```bash
+kite service install --home "$HOME/Library/Application Support/Kite/kite-data" --admin-port 9090 --admin-basic "admin:change-me"
+kite service status
+
+# Restart, stop, or unload and delete the plist
+kite service restart
+kite service stop
+kite service uninstall
+```
+
+### Dry-Run Inspection & Unattended Daemons (`kite start` / `kite stop`)
+- **Preview before installing**: Add `--dry-run` (and optionally `--platform windows|linux|macos`) to print the exact `sc.exe` commands, `systemd` unit file, or `launchd` `.plist` XML without modifying the machine:
+  ```bash
+  kite service install --home /var/lib/kite --dry-run --platform linux
+  ```
+- **Lightweight daemon mode**: For CI pipelines, containers, or local sessions where you do not want a persistent OS service, `kite start --home ./kite-data` launches a detached `Kite.Server` process and `kite stop --home ./kite-data` writes `<KITE_HOME>/state/server.stop` so Kestrel, active worker pools, and the Log Store flush and exit cleanly before any forced kill.
+
+---
+
 ## Core Concepts
 
 Understanding four rules up front saves almost all configuration guesswork later:
@@ -133,7 +194,7 @@ Every CLI command and server process resolves `KITE_HOME` in this order:
 4. `<repo-root>/kite-data` when running inside a checkout containing `Kite.slnx`
 5. OS default:
    - **Windows**: `%LOCALAPPDATA%\Kite\kite-data` (`%ProgramData%\Kite\kite-data` when running as a Windows Service)
-   - **macOS**: `~/Library/Application Support/Kite/kite-data` (`/var/lib/kite` as root; `$(brew --prefix)/var/kite` under `brew services`)
+   - **macOS**: `~/Library/Application Support/Kite/kite-data` (`/var/lib/kite` when running as root)
    - **Linux**: `$XDG_DATA_HOME/kite/kite-data` (`~/.local/share/kite/kite-data`), or `/var/lib/kite` under root / `systemd`
 
 Run `kite paths` anytime to see which directory won. Inside `KITE_HOME`, the layout is fixed:
@@ -739,6 +800,7 @@ If you work across several repositories locally, you don't have to juggle port n
 | `kite ps` / `kite instances` | List live Kite instances on the machine (`MeshLeader`, `MeshPeer`, `Standalone`) |
 | `kite run [--home <path>] [--mesh <auto\|leader\|peer\|off>] [--admin-port <port>] [--admin-basic <user:pass>] [--admin-token <token>]` | Run `Kite.Server` in the foreground (with optional Headless Web Studio) |
 | `kite admin [--port <n>] [--host <ip>] [--unix-socket <path>] [--basic <user:pass>] [--token <secret>] [--home <path>]` | Run the Headless Web Studio standalone against a `KITE_HOME` |
+| `kite service <install\|uninstall\|start\|stop\|restart\|status> [--name <kite>] [--home <path>] [--dry-run]` | Register and control Kite as an OS service (Windows SCM, systemd `Type=notify`, macOS `launchd`) |
 | `kite start [--home <path>]` | Launch `Kite.Server` as a background daemon |
 | `kite stop [--home <path>]` | Stop the background `Kite.Server` daemon |
 | `kite status [--home <path>]` | Print daemon health, PID, active bindings, and request totals |

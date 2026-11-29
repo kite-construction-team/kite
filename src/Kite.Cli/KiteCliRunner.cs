@@ -11,6 +11,9 @@ using Kite.Management.Core;
 using Kite.Management.Web;
 using Kite.Server.Hosting;
 using Kite.Server.LogStore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Hosting.WindowsServices;
 
 namespace Kite.Cli;
 
@@ -82,6 +85,9 @@ public static class KiteCliRunner
             case "admin":
                 return await RunStandaloneAdminAsync(args, layout, output, ct).ConfigureAwait(false);
 
+            case "service":
+                return await KiteServiceManager.ExecuteAsync(args[1..], layout, output, error, ct).ConfigureAwait(false);
+
             case "schema":
                 return await ExportSchemaAsync(args, output, error, ct).ConfigureAwait(false);
 
@@ -122,7 +128,45 @@ public static class KiteCliRunner
             _ => null
         };
 
+        bool runAsWindowsService = OperatingSystem.IsWindows() &&
+            (WindowsServiceHelpers.IsWindowsService() || args.Any(static a => string.Equals(a, "--service", StringComparison.OrdinalIgnoreCase)));
+
+        if (runAsWindowsService)
+        {
+            string serviceName = ReadOption(args, "--service-name")?.Trim() is { Length: > 0 } sn ? sn : "Kite";
+            HostApplicationBuilder builder = Host.CreateApplicationBuilder(args);
+            builder.Services.AddWindowsService(options => options.ServiceName = serviceName);
+            using IHost host = builder.Build();
+            IHostApplicationLifetime lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.ApplicationStopping);
+
+            await host.StartAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await RunServerCoreAsync(args, layout, meshOverride, output, () => lifetime.StopApplication(), linkedCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                await host.StopAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            return 0;
+        }
+
+        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await RunServerCoreAsync(args, layout, meshOverride, output, () => localCts.Cancel(), localCts.Token).ConfigureAwait(false);
+        return 0;
+    }
+
+    private static async Task RunServerCoreAsync(
+        string[] args,
+        KiteHomeLayout layout,
+        MeshMode? meshOverride,
+        TextWriter output,
+        Action requestShutdown,
+        CancellationToken ct)
+    {
         await using var engine = new KiteServerEngine(layout, meshModeOverride: meshOverride);
+        engine.StopRequested += requestShutdown;
         await engine.StartAsync(seedDefaultsIfEmpty: true, ct).ConfigureAwait(false);
 
         HeadlessAdminHost? adminHost = null;
@@ -133,6 +177,8 @@ public static class KiteCliRunner
             await adminHost.StartAsync(ct).ConfigureAwait(false);
             await output.WriteLineAsync($"Kite Headless Admin listening on {adminHost.ListenSummary} (cookieSession={(adminOpts.EnableSessionCookie ? "HttpOnly" : "off")})").ConfigureAwait(false);
         }
+
+        SystemdNotifier.NotifyReady();
 
         string domainsLabel = engine.MeshHostedDomains.Count > 0 ? string.Join(", ", engine.MeshHostedDomains) : "*";
         await output.WriteLineAsync($"Kite.Server running (id={engine.InstanceId}, role={engine.MeshRole}, home={layout.RootDirectory}, hosts=[{domainsLabel}]).").ConfigureAwait(false);
@@ -155,12 +201,13 @@ public static class KiteCliRunner
         {
         }
 
+        SystemdNotifier.NotifyStopping();
+        engine.StopRequested -= requestShutdown;
+
         if (adminHost is not null)
         {
             await adminHost.DisposeAsync().ConfigureAwait(false);
         }
-
-        return 0;
     }
 
     private static HeadlessAdminOptions? ResolveHeadlessAdminOptions(string[] args, AdminUiConfig cfg, bool forceEnable)
@@ -590,7 +637,7 @@ public static class KiteCliRunner
         return 0;
     }
 
-    private static string? ReadOption(string[] args, string flag)
+    internal static string? ReadOption(string[] args, string flag)
     {
         for (int i = 0; i < args.Length - 1; i++)
         {
@@ -612,6 +659,7 @@ public static class KiteCliRunner
         output.WriteLine("  ps    | instances");
         output.WriteLine("  run [--home <path>] [--mesh <auto|leader|peer|off>] [--admin-port <port>] [--admin-basic <user:pass>] [--admin-token <token>]");
         output.WriteLine("  admin [--port <n>] [--host <ip>] [--unix-socket <path>] [--basic <user:pass>] [--token <secret>] [--home <path>]");
+        output.WriteLine("  service <install|uninstall|start|stop|restart|status> [--name <kite>] [--home <path>] [--dry-run]");
         output.WriteLine("  start [--home <path>]");
         output.WriteLine("  stop [--home <path>]");
         output.WriteLine("  status [--home <path>]");
@@ -639,7 +687,7 @@ public static class KiteCliRunner
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.0.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.3.0";
     }
 
     private static async Task<int> PrintVersionAsync(TextWriter output)

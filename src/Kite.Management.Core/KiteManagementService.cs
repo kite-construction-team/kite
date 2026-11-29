@@ -355,14 +355,43 @@ public sealed class KiteManagementService
                 using Process proc = Process.GetProcessById(status.ServerPid);
                 if (!proc.HasExited)
                 {
-                    proc.Kill(entireProcessTree: true);
-                    await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                    // Signal graceful drain first so Kestrel, workers, and LogStore flush cleanly
+                    try
+                    {
+                        Directory.CreateDirectory(_layout.StateDirectory);
+                        await File.WriteAllTextAsync(_layout.ServerStopSignalPath, "stop\n", ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+
+                    bool exitedGracefully = false;
+                    for (int i = 0; i < 80; i++)
+                    {
+                        if (proc.HasExited)
+                        {
+                            exitedGracefully = true;
+                            break;
+                        }
+                        await Task.Delay(50, ct).ConfigureAwait(false);
+                    }
+
+                    if (!exitedGracefully && !proc.HasExited)
+                    {
+                        proc.Kill(entireProcessTree: true);
+                        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                    }
                 }
             }
             catch
             {
                 // Process already exited
             }
+        }
+
+        if (File.Exists(_layout.ServerStopSignalPath))
+        {
+            try { File.Delete(_layout.ServerStopSignalPath); } catch { }
         }
 
         if (File.Exists(_layout.ServerStatusPath))

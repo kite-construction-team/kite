@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="9.0.0" />
     <ProjectReference Include="..\Kite.Core\Kite.Core.csproj" />
     <ProjectReference Include="..\Kite.Worker\Kite.Worker.csproj" />
   </ItemGroup>

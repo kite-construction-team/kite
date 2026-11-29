@@ -307,7 +307,6 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
         }
 
         EnsureWriterStarted();
-        long seq = Interlocked.Increment(ref _nextSeq);
         long ts = item.TimestampUtcTicks > 0 ? item.TimestampUtcTicks : _timeProvider.GetUtcNow().UtcTicks;
         KeyValuePair<string, string>[]? attrs = null;
         if (item.Attributes is { Count: > 0 })
@@ -315,32 +314,34 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
             attrs = item.Attributes.ToArray();
         }
 
-        var record = new EncodedSegmentRecord(
-            seq,
-            ts,
-            item.Level,
-            item.Stream,
-            item.App ?? "",
-            item.Pool ?? "",
-            item.Worker ?? "",
-            item.Pid,
-            item.TraceId,
-            item.SpanId,
-            item.Message ?? "",
-            attrs);
-
+        EncodedSegmentRecord record;
         lock (_stateLock)
         {
+            long seq = Interlocked.Increment(ref _nextSeq);
+            record = new EncodedSegmentRecord(
+                seq,
+                ts,
+                item.Level,
+                item.Stream,
+                item.App ?? "",
+                item.Pool ?? "",
+                item.Worker ?? "",
+                item.Pid,
+                item.TraceId,
+                item.SpanId,
+                item.Message ?? "",
+                attrs);
+
             _hotBuffer.Add(record);
             if (_hotBuffer.Count > 16_384)
             {
                 _hotBuffer.RemoveRange(0, _hotBuffer.Count - 16_384);
             }
-        }
 
-        if (!_ingestChannel.Writer.TryWrite(record))
-        {
-            Interlocked.Increment(ref _droppedRecords);
+            if (!_ingestChannel.Writer.TryWrite(record))
+            {
+                Interlocked.Increment(ref _droppedRecords);
+            }
         }
 
         BroadcastToSubscribers(record);

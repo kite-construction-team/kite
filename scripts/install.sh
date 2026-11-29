@@ -63,7 +63,7 @@ done
 OS_NAME="$(uname -s)"
 if [ "$OS_NAME" != "Linux" ]; then
   if [ "$OS_NAME" = "Darwin" ]; then
-    die "macOS detected. Use Homebrew instead: brew install kite-construction-team/tap/kite"
+    die "macOS detected. Download the osx-arm64 or osx-x64 release archive from https://github.com/kite-construction-team/kite/releases"
   fi
   die "Unsupported OS '$OS_NAME'. This script targets Linux."
 fi
@@ -273,7 +273,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=30
 User=kite
 Group=kite
 Environment=KITE_HOME=$DATA_DIR
