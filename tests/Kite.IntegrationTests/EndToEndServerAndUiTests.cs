@@ -236,6 +236,86 @@ public sealed class EndToEndServerAndUiTests
         }
     }
 
+    [Fact]
+    public async Task DashboardTelemetryGraphs_ReflectRealTrafficAndSwitchModes()
+    {
+        string tempHome = Path.Combine(Path.GetTempPath(), $"kite-graphs-{Guid.NewGuid():N}");
+        var layout = new KiteHomeLayout(tempHome);
+        layout.EnsureDirectoriesCreated();
+
+        try
+        {
+            await using var serverEngine = new KiteServerEngine(layout, enableKestrelListeners: false);
+            await serverEngine.StartAsync(seedDefaultsIfEmpty: true);
+
+            await using var uiHost = new KiteInMemoryHost(layout);
+            await uiHost.StartAsync(seedDefaults: true);
+
+            // 1. Initial idle dashboard renders flat baseline sparkline (never hardcoded mock curve)
+            using InMemoryUiResponse idlePage = await uiHost.SendAsync("/?scope=server");
+            Assert.Equal(200, idlePage.StatusCode);
+            string idleHtml = await idlePage.ReadBodyAsStringAsync();
+            Assert.Contains("Kite Manager Studio v1.1.0", idleHtml);
+            Assert.DoesNotContain("Kite Manager Studio v10.0", idleHtml);
+            Assert.DoesNotContain("M0,26 Q20,28 40,18 T80,20 T120,10 T160,8", idleHtml);
+            Assert.Contains("id=\"spark-line\"", idleHtml);
+            Assert.Contains("id=\"telemetry-chart-svg\"", idleHtml);
+            Assert.Contains("d=\"M0,33 L160,33\"", idleHtml);
+
+            // 2. Drive real 2xx and 4xx traffic across two telemetry publish intervals
+            for (int i = 0; i < 4; i++)
+            {
+                var okCtx = new DefaultHttpContext();
+                okCtx.Request.Method = "GET";
+                okCtx.Request.Scheme = "http";
+                okCtx.Request.Headers["Host"] = "localhost";
+                okCtx.Connection.LocalPort = 80;
+                okCtx.Request.Path = "/index.html";
+                okCtx.Response.Body = new MemoryStream();
+                await serverEngine.Pipeline.ExecuteAsync(okCtx);
+                Assert.Equal(200, okCtx.Response.StatusCode);
+            }
+            await serverEngine.PublishStateSnapshotsAsync();
+
+            for (int i = 0; i < 2; i++)
+            {
+                var notFoundCtx = new DefaultHttpContext();
+                notFoundCtx.Request.Method = "GET";
+                notFoundCtx.Request.Scheme = "http";
+                notFoundCtx.Request.Headers["Host"] = "localhost";
+                notFoundCtx.Connection.LocalPort = 80;
+                notFoundCtx.Request.Path = "/missing-endpoint-" + i;
+                notFoundCtx.Response.Body = new MemoryStream();
+                await serverEngine.Pipeline.ExecuteAsync(notFoundCtx);
+                Assert.Equal(404, notFoundCtx.Response.StatusCode);
+            }
+            await serverEngine.PublishStateSnapshotsAsync();
+
+            // 3. /api/telemetry immediately sees new ServerStatus buckets without waiting for 1s cache expiry
+            using InMemoryUiResponse telemetryResp = await uiHost.SendAsync("/api/telemetry");
+            Assert.Equal(200, telemetryResp.StatusCode);
+            string telemetryJson = await telemetryResp.ReadBodyAsStringAsync();
+            Assert.Contains("\"requests\":6", telemetryJson);
+            Assert.Contains("\"c2\":4", telemetryJson);
+            Assert.Contains("\"c4\":2", telemetryJson);
+
+            // 4. Dashboard SSR now plots real non-flat curves in both sparkline & 4-series chart
+            using InMemoryUiResponse activePage = await uiHost.SendAsync("/?scope=server");
+            string activeHtml = await activePage.ReadBodyAsStringAsync();
+            Assert.DoesNotContain("d=\"M0,33 L160,33\"", activeHtml);
+            Assert.Contains("peak 4 req/bucket", activeHtml);
+            Assert.Contains("id=\"chart-line-4xx\"", activeHtml);
+            Assert.Contains("setTelemetryChartMode('rps')", activeHtml);
+        }
+        finally
+        {
+            if (Directory.Exists(tempHome))
+            {
+                try { Directory.Delete(tempHome, recursive: true); } catch { }
+            }
+        }
+    }
+
     private static DefaultHttpContext CreatePortalRequest(string method, string path)
     {
         var ctx = new DefaultHttpContext();

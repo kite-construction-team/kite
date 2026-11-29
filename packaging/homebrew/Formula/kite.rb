@@ -1,17 +1,17 @@
 class Kite < Formula
   desc "High-throughput .NET 10 edge web server, reverse proxy, TLS/ACME gateway, and polyglot app host"
   homepage "https://github.com/kite-construction-team/kite"
-  version "1.0.0"
+  version "1.1.0"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/kite-construction-team/kite/releases/download/v1.0.0/kite-v1.0.0-osx-arm64.tar.gz"
+      url "https://github.com/kite-construction-team/kite/releases/download/v1.1.0/kite-v1.1.0-osx-arm64.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
 
     on_intel do
-      url "https://github.com/kite-construction-team/kite/releases/download/v1.0.0/kite-v1.0.0-osx-x64.tar.gz"
+      url "https://github.com/kite-construction-team/kite/releases/download/v1.1.0/kite-v1.1.0-osx-x64.tar.gz"
       sha256 "0000000000000000000000000000000000000000000000000000000000000000"
     end
   end

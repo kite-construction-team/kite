@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Web;
@@ -39,6 +40,20 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
 
     public KiteManagementService ManagementService => _managementService;
     public KiteLogStoreClient LogStoreClient => _logStoreClient ??= new KiteLogStoreClient(_managementService.Layout);
+    public static string AppVersion { get; } = ResolveAppVersion();
+
+    private static string ResolveAppVersion()
+    {
+        Assembly asm = typeof(KiteInMemoryHost).Assembly;
+        string? info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(info))
+        {
+            int plusIdx = info.IndexOf('+');
+            return plusIdx > 0 ? info[..plusIdx] : info;
+        }
+
+        return asm.GetName().Version?.ToString(3) ?? "1.1.0";
+    }
 
     public void SwitchWorkspace(string kiteHomePath)
     {
@@ -155,13 +170,8 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         if (path.Equals("/api/events/stream", StringComparison.OrdinalIgnoreCase))
         {
             ManagementWorkspaceSnapshot live = await _managementService.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
-            long reqs = live.IsServerOnline ? (live.ServerStatus?.TotalRequestsProcessed ?? 0) : 0;
-            long conns = live.IsServerOnline ? (live.ServerStatus?.ActiveConnections ?? 0) : 0;
-            double heapMb = live.IsServerOnline ? (live.ServerStatus?.ManagedHeapBytes ?? 0) / (1024.0 * 1024.0) : 0.0;
-            double rps = live.IsServerOnline ? (live.ServerStatus?.RequestsPerSecond ?? 0.0) : 0.0;
-            int upstreamsCount = live.ServerStatus?.Upstreams.Count ?? live.ServerConfig.Upstreams.Count;
-
-            string ssePayload = $"retry: 2500\nevent: telemetry\ndata: {{\"isOnline\":{(live.IsServerOnline ? "true" : "false")},\"requests\":{reqs},\"activeConnections\":{conns},\"heapMb\":{heapMb.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)},\"rps\":{rps.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)},\"upstreams\":{upstreamsCount}}}\n\n";
+            string payloadJson = BuildTelemetryJson(live);
+            string ssePayload = $"retry: 1000\nevent: telemetry\ndata: {payloadJson}\n\n";
             var sseStream = new SegmentedBufferStream();
             sseStream.Write(Encoding.UTF8.GetBytes(ssePayload));
             sseStream.Position = 0;
@@ -173,6 +183,23 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                     ["Cache-Control"] = "no-cache"
                 },
                 sseStream);
+        }
+
+        if (path.Equals("/api/telemetry", StringComparison.OrdinalIgnoreCase))
+        {
+            ManagementWorkspaceSnapshot live = await _managementService.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
+            string payloadJson = BuildTelemetryJson(live);
+            var jsonStream = new SegmentedBufferStream();
+            jsonStream.Write(Encoding.UTF8.GetBytes(payloadJson));
+            jsonStream.Position = 0;
+            return new InMemoryUiResponse(
+                200,
+                "application/json; charset=utf-8",
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Cache-Control"] = "no-store"
+                },
+                jsonStream);
         }
 
         if (path.Equals("/api/pipeline-simulate", StringComparison.OrdinalIgnoreCase))
@@ -906,13 +933,13 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             ? FormatUptime(DateTimeOffset.UtcNow - srvStatus.StartedAtUtc)
             : "0d 0h 0m";
 
-        sb.Append("""
+        sb.Append($"""
             <!DOCTYPE html>
             <html class="dark" lang="en">
             <head>
                 <meta charset="utf-8" />
                 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-                <title>Kite Manager Studio v10.0 — Obsidian Telemetry</title>
+                <title>Kite Manager Studio v{Enc(AppVersion)} — Obsidian Telemetry</title>
                 <link rel="stylesheet" href="/css/kite-tailwind.css" />
             </head>
             <body class="bg-surface-container-lowest text-on-surface select-none overflow-x-hidden min-h-screen">
@@ -921,14 +948,14 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         // ============================================================================================
         // 1. MASTER SHELL HEADER (App Toolbar, Global Search & Scope Switcher; native Win32 frame owns caption controls)
         // ============================================================================================
-        sb.Append("""
+        sb.Append($"""
             <header class="fixed top-0 left-0 right-0 h-14 bg-surface-container-lowest/95 border-b border-surface-variant z-50 flex items-center justify-between px-space-md shadow-lg" onmousedown="if(event.target === this) sendHostMsg('window:drag')">
                 <div class="flex items-center gap-space-md pointer-events-auto" onmousedown="sendHostMsg('window:drag')">
-                    <div class="w-8 h-8 rounded-lg bg-surface-container-high border border-surface-variant flex items-center justify-center shadow-md" style="box-shadow: 0 0 10px rgba(0,242,254,0.2);">
+                    <div class="kite-brand-badge w-8 h-8 rounded-lg bg-surface-container-high border border-surface-variant flex items-center justify-center shadow-md" style="box-shadow: 0 0 10px rgba(0,242,254,0.2);">
                         <svg class="svg-icon-lg text-primary-container" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
                     </div>
                     <div class="flex flex-col">
-                        <span class="font-headline-sm text-primary tracking-tight font-semibold">Kite Manager Studio v10.0</span>
+                        <span class="font-headline-sm text-primary tracking-tight font-semibold">Kite Manager Studio v{Enc(AppVersion)}</span>
                         <span class="font-label-code-sm text-on-surface-variant">WebView2 Zero-Port • .NET 10 x64 Native</span>
                     </div>
             """);
@@ -1013,19 +1040,19 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         // ============================================================================================
         string navDashboardCls = isDashboardView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
-            : "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
         string navSitesPoolsCls = isSitesOrPoolsView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
-            : "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
         string navConfigCls = isConfigView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
-            : "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
         string navWorkersCls = isWorkersView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
-            : "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
         string navLogsCls = isLogsView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
-            : "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
 
         sb.Append($"""
             <aside class="fixed left-0 top-14 bottom-8 w-72 bg-surface-container-low/95 border-b border-surface-variant z-40 flex flex-col justify-between overflow-y-auto" style="border-right: 1px solid rgba(255,255,255,0.07);">
@@ -1149,7 +1176,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(flashMessage))
         {
             sb.Append($"""
-                        <div class="p-space-sm px-space-md rounded-lg bg-surface-container border border-surface-variant laser-edge-cyan flex items-center justify-between font-label-code-md text-primary">
+                        <div class="kite-flash-banner p-space-sm px-space-md rounded-lg bg-surface-container border border-surface-variant laser-edge-cyan flex items-center justify-between font-label-code-md text-primary">
                             <span class="flex items-center gap-2"><span class="dot-cyan"></span>{Enc(flashMessage)}</span>
                             <span class="font-badge-label text-tertiary-container">ATOMIC SYNC OK</span>
                         </div>
@@ -1265,6 +1292,8 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                         e.preventDefault();
                         const input = document.getElementById('siteSearchInput') || document.getElementById('globalSearchInput');
                         if (input) { input.focus(); input.select(); }
+                    } else if (e.key === 'Escape') {
+                        document.querySelectorAll('[id^="modal-"].flex, #thread-modal.flex, #stdout-modal.flex').forEach(m => toggleModal(m.id, false));
                     }
                 });
             </script>
@@ -1297,6 +1326,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
 
         sb.Append($"""
             <section class="flex flex-col md:flex-row md:items-center justify-between gap-space-md p-space-md rounded-xl obsidian-card shadow-lg relative overflow-hidden">
+                <div class="kite-laser-scan absolute top-0 left-0 right-0" style="height: 2px; background: linear-gradient(90deg, transparent, #00f2fe, transparent);"></div>
                 <div class="flex items-center gap-space-md min-w-0 relative z-10">
                     <div class="w-10 h-10 rounded-lg bg-surface-container-highest flex items-center justify-center shrink-0">
                         <svg class="svg-icon-lg text-primary-container" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
@@ -1363,15 +1393,12 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                         <span id="kpi-total-reqs" class="font-headline-xl text-primary font-bold font-mono">{totalReqs:N0}</span>
                         <span class="font-label-code-md text-on-surface-variant">Active: <span id="kpi-active-conns">{activeConns}</span></span>
                     </div>
-                    <div class="h-8 w-full mt-1">
-                        <svg class="w-full h-full text-primary-container" fill="none" preserveAspectRatio="none" viewBox="0 0 160 36">
-                            <path d="M0,26 Q20,28 40,18 T80,20 T120,10 T160,8" stroke="currentColor" stroke-linecap="round" stroke-width="2"></path>
-                            <path d="M0,26 Q20,28 40,18 T80,20 T120,10 T160,8 L160,36 L0,36 Z" fill="currentColor" fill-opacity="0.10"></path>
-                        </svg>
+                    <div id="spark-container" class="h-8 w-full mt-1 relative">
+                        {BuildRequestsSparklineSvg(srvStatus, isOnline)}
                     </div>
                     <div class="flex items-center justify-between mt-2 pt-1 font-label-code-sm text-on-surface-variant">
-                        <span>Worker Queues: <strong class="text-on-surface">0 blocked</strong></span>
-                        <span>Cache Hits: <strong class="text-tertiary-container">{totalCacheHits}</strong></span>
+                        <span>Rate: <strong id="spark-rate-label" class="text-on-surface">{(isOnline ? $"{(srvStatus?.RequestsPerSecond ?? 0.0):F1} rps" : "offline")}</strong></span>
+                        <span>Cache Hits: <strong id="kpi-cache-hits" class="text-tertiary-container">{totalCacheHits}</strong></span>
                     </div>
                 </div>
 
@@ -1386,13 +1413,13 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                     </div>
                     <div class="grid grid-cols-8 gap-1 h-3 my-1">
                         <div class="bg-primary-container/20 rounded-sm"></div>
-                        <div class="bg-primary-container rounded-sm"></div>
+                        <div class="kite-eq-bar bg-primary-container rounded-sm" style="animation-delay: 0s;"></div>
                         <div class="bg-primary-container/20 rounded-sm"></div>
                         <div class="bg-primary-container/15 rounded-sm"></div>
-                        <div class="bg-primary-container rounded-sm"></div>
+                        <div class="kite-eq-bar bg-primary-container rounded-sm" style="animation-delay: 0.45s;"></div>
                         <div class="bg-primary-container/20 rounded-sm"></div>
                         <div class="bg-primary-container/15 rounded-sm"></div>
-                        <div class="bg-primary-container rounded-sm"></div>
+                        <div class="kite-eq-bar bg-primary-container rounded-sm" style="animation-delay: 0.9s;"></div>
                     </div>
                     <div class="flex items-center justify-between mt-2 pt-1 font-label-code-sm text-on-surface-variant">
                         <span>Hosted Sites: <strong class="text-primary">{workspace.Sites.Count}</strong></span>
@@ -1403,14 +1430,14 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                 <div class="p-space-md rounded-xl obsidian-card shadow-md flex flex-col justify-between">
                     <div class="flex items-center justify-between">
                         <span class="font-badge-label uppercase text-on-surface-variant">.NET 10 Managed Heap</span>
-                        <span class="font-label-code-sm text-secondary bg-surface-container-highest px-1.5 py-0.5 rounded">GC: {gen0}/{gen1}/{gen2}</span>
+                        <span id="kpi-gc-counts" class="font-label-code-sm text-secondary bg-surface-container-highest px-1.5 py-0.5 rounded">GC: {gen0}/{gen1}/{gen2}</span>
                     </div>
                     <div class="my-space-sm flex items-baseline justify-between">
                         <span class="font-headline-xl text-on-surface font-bold font-mono"><span id="kpi-heap-mb">{heapMb:F2}</span> <span class="text-secondary text-headline-sm">MB</span></span>
                         <span class="font-label-code-sm text-on-surface-variant">DATAS Server GC</span>
                     </div>
                     <div class="w-full bg-surface-container-highest h-2 rounded-full overflow-hidden my-1">
-                        <div class="h-full bg-secondary rounded-full" style="width: {Math.Clamp(heapMb * 2.5, 8, 95):F0}%"></div>
+                        <div id="kpi-heap-bar" class="kite-progress-bar h-full bg-secondary rounded-full" style="width: {Math.Clamp(heapMb * 2.5, 8, 95):F0}%"></div>
                     </div>
                     <div class="flex items-center justify-between mt-2 pt-1 font-label-code-sm text-on-surface-variant">
                         <span>LOH Allocations: <strong class="text-secondary">0 B</strong></span>
@@ -1425,12 +1452,12 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                     </div>
                     <div class="my-space-sm flex flex-col gap-0.5">
                         <div class="flex items-center justify-between font-label-code-lg text-on-surface">
-                            <span class="text-primary-container">↑ {(srvStatus?.MbpsOut ?? 0.0):F2} Mbps</span>
-                            <span class="font-label-code-sm text-on-surface-variant">Out ({FormatBytes(totalBytesSent)})</span>
+                            <span id="kpi-mbps-out" class="text-primary-container">↑ {(srvStatus?.MbpsOut ?? 0.0):F2} Mbps</span>
+                            <span id="kpi-bytes-out" class="font-label-code-sm text-on-surface-variant">Out ({FormatBytes(totalBytesSent)})</span>
                         </div>
                         <div class="flex items-center justify-between font-label-code-lg text-on-surface">
-                            <span class="text-secondary">↓ {(srvStatus?.MbpsIn ?? 0.0):F2} Mbps</span>
-                            <span class="font-label-code-sm text-on-surface-variant">Avg {(srvStatus?.AvgLatencyMs ?? 0.0):F1}ms / p99 {(srvStatus?.P99LatencyMs ?? 0.0):F1}ms</span>
+                            <span id="kpi-mbps-in" class="text-secondary">↓ {(srvStatus?.MbpsIn ?? 0.0):F2} Mbps</span>
+                            <span id="kpi-latency-pair" class="font-label-code-sm text-on-surface-variant">Avg {(srvStatus?.AvgLatencyMs ?? 0.0):F1}ms / p99 {(srvStatus?.P99LatencyMs ?? 0.0):F1}ms</span>
                         </div>
                     </div>
                     <div class="h-3 w-full flex items-center gap-0.5 mt-1">
@@ -1440,7 +1467,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                     </div>
                     <div class="flex items-center justify-between mt-2 pt-1 font-label-code-sm text-on-surface-variant">
                         <span>Pools: <strong class="text-on-surface">{workspace.Pools.Count}</strong></span>
-                        <span>Cache Hit: <strong class="text-tertiary-container">{(srvStatus?.CacheHitRatioPercent ?? 0.0):F1}%</strong></span>
+                        <span>Cache Hit: <strong id="kpi-cache-ratio" class="text-tertiary-container">{(srvStatus?.CacheHitRatioPercent ?? 0.0):F1}%</strong></span>
                     </div>
                 </div>
             </section>
@@ -1453,23 +1480,36 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                             <span class="font-headline-sm text-on-surface font-semibold">HTTP Response Codes &amp; Traffic Distribution</span>
                             <span class="font-label-code-sm text-on-surface-variant">60s rolling telemetry across {activeBindings} Kestrel host binding(s)</span>
                         </div>
-                        <div class="flex items-center gap-space-sm font-label-code-sm">
-                            <span class="flex items-center gap-1.5 text-tertiary"><span class="dot-emerald"></span>2xx OK</span>
-                            <span class="flex items-center gap-1.5 text-primary-container"><span class="dot-cyan"></span>3xx Cache/Redir</span>
-                            <span class="flex items-center gap-1.5 text-secondary"><span class="dot-violet"></span>4xx Warn</span>
-                            <span class="flex items-center gap-1.5 text-error"><span class="dot-crimson"></span>5xx Err</span>
+                        <div class="flex flex-wrap items-center gap-space-sm font-label-code-sm">
+                            <div class="flex items-center bg-surface-container-lowest p-0.5 rounded border border-surface-variant">
+                                <button type="button" id="btn-chart-codes" onclick="setTelemetryChartMode('codes')" class="px-2 py-0.5 rounded bg-primary-container text-on-primary-container font-semibold">Status Codes</button>
+                                <button type="button" id="btn-chart-rps" onclick="setTelemetryChartMode('rps')" class="px-2 py-0.5 rounded text-on-surface-variant hover:text-on-surface">Req/s</button>
+                            </div>
+                            <span id="legend-codes" class="flex items-center gap-space-sm">
+                                <span class="flex items-center gap-1.5 text-tertiary"><span class="dot-emerald"></span>2xx OK</span>
+                                <span class="flex items-center gap-1.5 text-primary-container"><span class="dot-cyan"></span>3xx Cache/Redir</span>
+                                <span class="flex items-center gap-1.5 text-secondary"><span class="dot-violet"></span>4xx Warn</span>
+                                <span class="flex items-center gap-1.5 text-error"><span class="dot-crimson"></span>5xx Err</span>
+                            </span>
+                            <span id="legend-rps" class="hidden items-center gap-1.5 text-primary-container">
+                                <span class="dot-cyan"></span>Throughput (req/s)
+                            </span>
                         </div>
                     </div>
-                    <div class="relative w-full h-44 my-space-xs bg-surface-container-lowest/80 rounded-lg p-space-sm overflow-hidden flex flex-col justify-between border border-surface-variant">
-                        {BuildTelemetrySvgChart(srvStatus)}
-                        <div class="flex justify-between items-center font-label-code-sm text-on-surface-variant/50">
-                            <span>-60s</span><span>-45s</span><span>-30s</span><span>-15s</span><span class="text-primary-container font-semibold">0s ({(srvStatus?.RequestsPerSecond ?? 0.0):F1} rps Live)</span>
+                    <div id="telemetry-chart-box" class="relative w-full h-44 my-space-xs bg-surface-container-lowest/80 rounded-lg p-space-sm overflow-hidden flex flex-col justify-between border border-surface-variant">
+                        <span id="chart-y-max" class="absolute font-badge-label text-on-surface-variant/70 bg-surface-container/80 px-1.5 py-0.5 rounded pointer-events-none" style="top: 6px; left: 8px; z-index: 5;">{BuildChartPeakLabel(srvStatus)}</span>
+                        <div id="chart-tooltip" class="hidden absolute obsidian-glass rounded-lg px-2.5 py-1.5 font-label-code-sm shadow-xl pointer-events-none" style="top: 8px; right: 10px; z-index: 15; min-width: 170px;"></div>
+                        <div id="telemetry-chart-svg-wrap" class="flex-1 min-h-0 relative">
+                            {BuildTelemetrySvgChart(srvStatus, isOnline)}
+                        </div>
+                        <div class="flex justify-between items-center font-label-code-sm text-on-surface-variant/50 pt-1">
+                            <span>-60s</span><span>-45s</span><span>-30s</span><span>-15s</span><span id="chart-live-rps" class="text-primary-container font-semibold">0s ({(srvStatus?.RequestsPerSecond ?? 0.0):F1} rps Live)</span>
                         </div>
                     </div>
                     <div class="grid grid-cols-3 gap-space-sm pt-space-xs font-label-code-sm text-on-surface-variant">
                         <div class="flex flex-col"><span>Route Lookup Complexity</span><span class="text-on-surface font-semibold">O(1) FrozenDictionary (0 B/op)</span></div>
-                        <div class="flex flex-col"><span>99th Pct Latency</span><span class="text-on-surface font-semibold">{(srvStatus?.P99LatencyMs ?? 0.0):F2} ms (Avg {(srvStatus?.AvgLatencyMs ?? 0.0):F2} ms)</span></div>
-                        <div class="flex flex-col"><span>In-Memory Static Cache</span><span class="text-primary-container font-semibold">{totalCacheHits} Hits ({(srvStatus?.CacheHitRatioPercent ?? 0.0):F1}% ratio)</span></div>
+                        <div class="flex flex-col"><span>99th Pct Latency</span><span id="kpi-p99-summary" class="text-on-surface font-semibold">{(srvStatus?.P99LatencyMs ?? 0.0):F2} ms (Avg {(srvStatus?.AvgLatencyMs ?? 0.0):F2} ms)</span></div>
+                        <div class="flex flex-col"><span>In-Memory Static Cache</span><span id="kpi-cache-summary" class="text-primary-container font-semibold">{totalCacheHits} Hits ({(srvStatus?.CacheHitRatioPercent ?? 0.0):F1}% ratio)</span></div>
                     </div>
                 </div>
 
@@ -1479,7 +1519,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                             <span class="font-headline-sm text-on-surface font-semibold">Core Kite Subsystems</span>
                             <span class="font-label-code-sm text-on-surface-variant">Kestrel &amp; Filesystem Control Plane</span>
                         </div>
-                        <span class="font-badge-label px-1.5 py-0.5 rounded bg-surface-container-highest text-primary-container">v10.0</span>
+                        <span class="font-badge-label px-1.5 py-0.5 rounded bg-surface-container-highest text-primary-container">v{Enc(AppVersion)}</span>
                     </div>
                     <div class="flex flex-col gap-2 my-space-xs">
                         <div class="p-space-sm rounded-lg bg-surface-container-low border border-surface-variant flex items-center justify-between">
@@ -1726,28 +1766,297 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             </section>
             """);
 
-        sb.Append("""
+        string initialTelemetryJson = BuildTelemetryJson(workspace);
+        sb.Append($$"""
             <script>
                 (function () {
-                    if (!window.EventSource) return;
-                    let es = null;
-                    const timer = setTimeout(function () {
-                        es = new EventSource('/api/events/stream');
-                        es.addEventListener('telemetry', function (evt) {
-                            try {
-                                const d = JSON.parse(evt.data);
-                                const r = document.getElementById('kpi-total-reqs');
-                                const c = document.getElementById('kpi-active-conns');
-                                const h = document.getElementById('kpi-heap-mb');
-                                const p = document.getElementById('kpi-rps');
-                                if (r) r.textContent = Number(d.requests || 0).toLocaleString();
-                                if (c) c.textContent = String(d.activeConnections || 0);
-                                if (h) h.textContent = Number(d.heapMb || 0).toFixed(2);
-                                if (p) p.textContent = Number(d.rps || 0).toFixed(1) + ' rps';
-                            } catch (_) {}
+                    const initialData = {{initialTelemetryJson}};
+                    let latestSamples = Array.isArray(initialData.samples) ? initialData.samples : [];
+                    let chartMode = 'codes';
+                    let lastHoverIdx = -1;
+
+                    function pulseKpi(el, nextText) {
+                        if (!el || el.textContent === nextText) return;
+                        el.textContent = nextText;
+                        el.classList.remove('kpi-tick');
+                        void el.offsetWidth;
+                        el.classList.add('kpi-tick');
+                    }
+
+                    function fmtBytes(b) {
+                        if (b < 1024) return b + ' B';
+                        if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+                        return (b / (1024 * 1024)).toFixed(2) + ' MB';
+                    }
+
+                    function bucketTotal(b) {
+                        return (b.c2 || 0) + (b.c3 || 0) + (b.c4 || 0) + (b.c5 || 0);
+                    }
+
+                    function updateSparkline(samples, currentRps, isOnline) {
+                        const lineEl = document.getElementById('spark-line');
+                        const areaEl = document.getElementById('spark-area');
+                        const headEl = document.getElementById('spark-head');
+                        if (!lineEl || !areaEl) return;
+
+                        if (!isOnline) {
+                            lineEl.setAttribute('d', 'M0,33 L160,33');
+                            lineEl.setAttribute('stroke-opacity', '0.35');
+                            areaEl.setAttribute('d', 'M0,33 L160,33 L160,36 L0,36 Z');
+                            if (headEl) headEl.style.display = 'none';
+                            return;
+                        }
+
+                        const vals = samples && samples.length > 0
+                            ? samples.map(b => (b.rps > 0 ? b.rps : bucketTotal(b)))
+                            : [Number(currentRps || 0)];
+
+                        if (vals.length === 1) vals.unshift(vals[0]);
+                        const maxVal = Math.max.apply(null, vals);
+
+                        if (maxVal <= 0) {
+                            lineEl.setAttribute('d', 'M0,33 L160,33');
+                            lineEl.setAttribute('stroke-opacity', '0.45');
+                            areaEl.setAttribute('d', 'M0,33 L160,33 L160,36 L0,36 Z');
+                            if (headEl) {
+                                headEl.style.display = '';
+                                headEl.setAttribute('cx', '160');
+                                headEl.setAttribute('cy', '33');
+                            }
+                            return;
+                        }
+
+                        lineEl.setAttribute('stroke-opacity', '1');
+                        const step = 160 / Math.max(1, vals.length - 1);
+                        let d = '';
+                        let lastX = 160, lastY = 33;
+                        for (let i = 0; i < vals.length; i++) {
+                            const x = i * step;
+                            const y = 33 - Math.min(29, Math.max(0, (vals[i] / maxVal) * 28));
+                            d += (i === 0 ? 'M' : ' L') + x.toFixed(1) + ',' + y.toFixed(1);
+                            lastX = x;
+                            lastY = y;
+                        }
+                        lineEl.setAttribute('d', d);
+                        areaEl.setAttribute('d', d + ' L160,36 L0,36 Z');
+                        if (headEl) {
+                            headEl.style.display = '';
+                            headEl.setAttribute('cx', lastX.toFixed(1));
+                            headEl.setAttribute('cy', lastY.toFixed(1));
+                        }
+                    }
+
+                    function updateMainChart(samples, isOnline) {
+                        const yMaxEl = document.getElementById('chart-y-max');
+                        const emptyEl = document.getElementById('chart-empty-hint');
+                        const poly2 = document.getElementById('chart-line-2xx');
+                        const area2 = document.getElementById('chart-area-2xx');
+                        const poly3 = document.getElementById('chart-line-3xx');
+                        const poly4 = document.getElementById('chart-line-4xx');
+                        const poly5 = document.getElementById('chart-line-5xx');
+                        const polyRps = document.getElementById('chart-line-rps');
+                        const areaRps = document.getElementById('chart-area-rps');
+                        if (!poly2 || !area2 || !polyRps || !areaRps) return;
+
+                        const showRps = chartMode === 'rps';
+                        poly2.style.display = showRps ? 'none' : '';
+                        area2.style.display = showRps ? 'none' : '';
+                        if (poly3) poly3.style.display = showRps ? 'none' : '';
+                        if (poly4) poly4.style.display = showRps ? 'none' : '';
+                        if (poly5) poly5.style.display = showRps ? 'none' : '';
+                        polyRps.style.display = showRps ? '' : 'none';
+                        areaRps.style.display = showRps ? '' : 'none';
+
+                        if (!samples || samples.length === 0) {
+                            if (yMaxEl) yMaxEl.textContent = showRps ? '0.0 req/s' : '0 req/bucket';
+                            if (emptyEl) emptyEl.style.display = '';
+                            return;
+                        }
+
+                        const list = samples.length === 1 ? [samples[0], samples[0]] : samples;
+                        if (emptyEl) {
+                            const hasAnyTraffic = list.some(b => b.rps > 0 || bucketTotal(b) > 0);
+                            emptyEl.style.display = (!isOnline || !hasAnyTraffic) ? '' : 'none';
+                        }
+
+                        const step = 500 / Math.max(1, list.length - 1);
+                        if (showRps) {
+                            const peakRps = Math.max(0.1, ...list.map(b => Number(b.rps || 0)));
+                            if (yMaxEl) yMaxEl.textContent = 'peak ' + peakRps.toFixed(1) + ' req/s';
+                            const ptsRps = [];
+                            for (let i = 0; i < list.length; i++) {
+                                const x = i * step;
+                                const y = 136 - Math.min(120, Math.max(0, (Number(list[i].rps || 0) / peakRps) * 116));
+                                ptsRps.push(x.toFixed(1) + ',' + y.toFixed(1));
+                            }
+                            const lineRps = ptsRps.join(' ');
+                            polyRps.setAttribute('points', lineRps);
+                            areaRps.setAttribute('points', lineRps + ' 500,136 0,136');
+                        } else {
+                            let maxVal = 1;
+                            for (let i = 0; i < list.length; i++) {
+                                const b = list[i];
+                                maxVal = Math.max(maxVal, b.c2 || 0, b.c3 || 0, b.c4 || 0, b.c5 || 0);
+                            }
+                            const anyCount = list.some(b => bucketTotal(b) > 0);
+                            if (yMaxEl) yMaxEl.textContent = anyCount ? ('peak ' + maxVal + ' req/bucket') : '0 req/bucket';
+                            const p2 = [], p3 = [], p4 = [], p5 = [];
+                            for (let i = 0; i < list.length; i++) {
+                                const x = i * step;
+                                const b = list[i];
+                                const y2 = 136 - Math.min(120, Math.max(0, ((b.c2 || 0) / maxVal) * 116));
+                                const y3 = 136 - Math.min(120, Math.max(0, ((b.c3 || 0) / maxVal) * 116));
+                                const y4 = 136 - Math.min(120, Math.max(0, ((b.c4 || 0) / maxVal) * 116));
+                                const y5 = 136 - Math.min(120, Math.max(0, ((b.c5 || 0) / maxVal) * 116));
+                                p2.push(x.toFixed(1) + ',' + y2.toFixed(1));
+                                p3.push(x.toFixed(1) + ',' + y3.toFixed(1));
+                                p4.push(x.toFixed(1) + ',' + y4.toFixed(1));
+                                p5.push(x.toFixed(1) + ',' + y5.toFixed(1));
+                            }
+                            const s2 = p2.join(' ');
+                            poly2.setAttribute('points', s2);
+                            area2.setAttribute('points', s2 + ' 500,136 0,136');
+                            if (poly3) poly3.setAttribute('points', p3.join(' '));
+                            if (poly4) poly4.setAttribute('points', p4.join(' '));
+                            if (poly5) poly5.setAttribute('points', p5.join(' '));
+                        }
+                    }
+
+                    function renderTooltipAt(idx) {
+                        const tip = document.getElementById('chart-tooltip');
+                        const cross = document.getElementById('chart-crosshair');
+                        if (!tip || !cross || !latestSamples || latestSamples.length === 0) return;
+                        if (idx < 0 || idx >= latestSamples.length) {
+                            tip.classList.add('hidden');
+                            cross.style.display = 'none';
+                            return;
+                        }
+                        const b = latestSamples[idx];
+                        const svgX = latestSamples.length > 1 ? (idx * (500 / (latestSamples.length - 1))) : 250;
+                        cross.setAttribute('x1', svgX.toFixed(1));
+                        cross.setAttribute('x2', svgX.toFixed(1));
+                        cross.style.display = '';
+                        let tsLabel = 'sample #' + (idx + 1);
+                        if (b.ts > 0) {
+                            try { tsLabel = new Date(b.ts * 1000).toISOString().slice(11, 19) + ' UTC'; } catch (_) {}
+                        }
+                        tip.innerHTML =
+                            '<div class="flex items-center justify-between gap-3 border-b border-surface-variant pb-0.5 mb-1">' +
+                                '<span class="text-primary font-semibold">' + tsLabel + '</span>' +
+                                '<span class="text-primary-container font-bold">' + Number(b.rps || 0).toFixed(1) + ' rps</span>' +
+                            '</div>' +
+                            '<div class="grid grid-cols-2 gap-x-3 gap-y-0.5">' +
+                                '<span class="text-tertiary">2xx: <strong>' + (b.c2 || 0) + '</strong></span>' +
+                                '<span class="text-primary-container">3xx: <strong>' + (b.c3 || 0) + '</strong></span>' +
+                                '<span class="text-secondary">4xx: <strong>' + (b.c4 || 0) + '</strong></span>' +
+                                '<span class="text-error">5xx: <strong>' + (b.c5 || 0) + '</strong></span>' +
+                                '<span class="text-on-surface-variant">p99: <strong>' + Number(b.p99 || 0).toFixed(1) + 'ms</strong></span>' +
+                                '<span class="text-on-surface-variant">out: <strong>' + Number(b.mbpsOut || 0).toFixed(2) + 'Mb</strong></span>' +
+                            '</div>';
+                        tip.classList.remove('hidden');
+                    }
+
+                    window.setTelemetryChartMode = function (mode) {
+                        chartMode = mode === 'rps' ? 'rps' : 'codes';
+                        const btnCodes = document.getElementById('btn-chart-codes');
+                        const btnRps = document.getElementById('btn-chart-rps');
+                        const legCodes = document.getElementById('legend-codes');
+                        const legRps = document.getElementById('legend-rps');
+                        if (btnCodes && btnRps) {
+                            btnCodes.className = chartMode === 'codes'
+                                ? 'px-2 py-0.5 rounded bg-primary-container text-on-primary-container font-semibold'
+                                : 'px-2 py-0.5 rounded text-on-surface-variant hover:text-on-surface';
+                            btnRps.className = chartMode === 'rps'
+                                ? 'px-2 py-0.5 rounded bg-primary-container text-on-primary-container font-semibold'
+                                : 'px-2 py-0.5 rounded text-on-surface-variant hover:text-on-surface';
+                        }
+                        if (legCodes && legRps) {
+                            legCodes.classList.toggle('hidden', chartMode !== 'codes');
+                            legCodes.classList.toggle('flex', chartMode === 'codes');
+                            legRps.classList.toggle('hidden', chartMode !== 'rps');
+                            legRps.classList.toggle('flex', chartMode === 'rps');
+                        }
+                        updateMainChart(latestSamples, true);
+                    };
+
+                    function applyTelemetry(d) {
+                        if (!d) return;
+                        pulseKpi(document.getElementById('kpi-total-reqs'), Number(d.requests || 0).toLocaleString());
+                        pulseKpi(document.getElementById('kpi-active-conns'), String(d.activeConnections || 0));
+                        const heapVal = Number(d.heapMb || 0);
+                        pulseKpi(document.getElementById('kpi-heap-mb'), heapVal.toFixed(2));
+                        const rpsStr = Number(d.rps || 0).toFixed(1) + ' rps';
+                        pulseKpi(document.getElementById('kpi-rps'), rpsStr);
+
+                        const sr = document.getElementById('spark-rate-label');
+                        if (sr) sr.textContent = d.isOnline ? rpsStr : 'offline';
+
+                        const hb = document.getElementById('kpi-heap-bar');
+                        if (hb) hb.style.width = Math.min(95, Math.max(8, Math.round(heapVal * 2.5))) + '%';
+
+                        const ch = document.getElementById('kpi-cache-hits');
+                        if (ch) ch.textContent = String(d.cacheHits || 0);
+                        const gc = document.getElementById('kpi-gc-counts');
+                        if (gc) gc.textContent = 'GC: ' + (d.gen0 || 0) + '/' + (d.gen1 || 0) + '/' + (d.gen2 || 0);
+                        const mo = document.getElementById('kpi-mbps-out');
+                        if (mo) mo.textContent = '↑ ' + Number(d.mbpsOut || 0).toFixed(2) + ' Mbps';
+                        const mi = document.getElementById('kpi-mbps-in');
+                        if (mi) mi.textContent = '↓ ' + Number(d.mbpsIn || 0).toFixed(2) + ' Mbps';
+                        const bo = document.getElementById('kpi-bytes-out');
+                        if (bo) bo.textContent = 'Out (' + fmtBytes(Number(d.totalBytesSent || 0)) + ')';
+                        const lp = document.getElementById('kpi-latency-pair');
+                        if (lp) lp.textContent = 'Avg ' + Number(d.avgLatencyMs || 0).toFixed(1) + 'ms / p99 ' + Number(d.p99LatencyMs || 0).toFixed(1) + 'ms';
+                        const cr = document.getElementById('kpi-cache-ratio');
+                        if (cr) cr.textContent = Number(d.cacheHitRatioPercent || 0).toFixed(1) + '%';
+                        const lr = document.getElementById('chart-live-rps');
+                        if (lr) lr.textContent = '0s (' + rpsStr + ' Live)';
+                        const ps = document.getElementById('kpi-p99-summary');
+                        if (ps) ps.textContent = Number(d.p99LatencyMs || 0).toFixed(2) + ' ms (Avg ' + Number(d.avgLatencyMs || 0).toFixed(2) + ' ms)';
+                        const cs = document.getElementById('kpi-cache-summary');
+                        if (cs) cs.textContent = (d.cacheHits || 0) + ' Hits (' + Number(d.cacheHitRatioPercent || 0).toFixed(1) + '% ratio)';
+
+                        if (Array.isArray(d.samples)) {
+                            latestSamples = d.samples;
+                        }
+                        updateSparkline(latestSamples, d.rps, d.isOnline);
+                        updateMainChart(latestSamples, d.isOnline);
+                        if (lastHoverIdx >= 0) renderTooltipAt(Math.min(lastHoverIdx, Math.max(0, latestSamples.length - 1)));
+                    }
+
+                    const wrap = document.getElementById('telemetry-chart-svg-wrap');
+                    if (wrap) {
+                        wrap.addEventListener('mousemove', function (ev) {
+                            if (!latestSamples || latestSamples.length === 0) return;
+                            const rect = wrap.getBoundingClientRect();
+                            if (rect.width <= 0) return;
+                            const relX = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+                            lastHoverIdx = Math.round(relX * Math.max(0, latestSamples.length - 1));
+                            renderTooltipAt(lastHoverIdx);
                         });
-                    }, 1200);
-                    window.addEventListener('beforeunload', () => { clearTimeout(timer); if (es) es.close(); });
+                        wrap.addEventListener('mouseleave', function () {
+                            lastHoverIdx = -1;
+                            renderTooltipAt(-1);
+                        });
+                    }
+
+                    let pollInFlight = false;
+                    async function pollTelemetry() {
+                        if (pollInFlight) return;
+                        pollInFlight = true;
+                        try {
+                            const resp = await fetch('/api/telemetry', { cache: 'no-store' });
+                            if (resp.ok) {
+                                const d = await resp.json();
+                                applyTelemetry(d);
+                            }
+                        } catch (_) {
+                        } finally {
+                            pollInFlight = false;
+                        }
+                    }
+
+                    const pollTimer = setInterval(pollTelemetry, 1000);
+                    window.addEventListener('beforeunload', () => clearInterval(pollTimer));
                 })();
             </script>
             """);
@@ -2306,7 +2615,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
 
             sb.Append($"""
                 <div class="rounded-lg obsidian-card shadow-xl p-space-md flex flex-col gap-space-md relative overflow-hidden">
-                    <div class="absolute top-0 left-0 right-0" style="height: 2px; background: linear-gradient(90deg, transparent, #00f2fe, transparent);"></div>
+                    <div class="kite-laser-scan absolute top-0 left-0 right-0" style="height: 2px; background: linear-gradient(90deg, transparent, #00f2fe, transparent);"></div>
                     <div class="flex flex-wrap items-center justify-between gap-space-sm pb-space-xs border-b border-surface-variant">
                         <div class="flex items-center gap-space-sm">
                             <div class="w-8 h-8 rounded bg-surface-container-highest flex items-center justify-center text-primary-container font-bold">⚙</div>
@@ -2518,54 +2827,189 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             """);
     }
 
-    private static string BuildTelemetrySvgChart(ServerStatus? srvStatus)
+    private static string BuildTelemetryJson(ManagementWorkspaceSnapshot live)
+    {
+        ServerStatus? srv = live.IsServerOnline ? live.ServerStatus : null;
+        long reqs = srv?.TotalRequestsProcessed ?? 0;
+        long conns = srv?.ActiveConnections ?? 0;
+        int activeBindings = srv?.ActiveBindingsCount ?? 0;
+        long totalBytesSent = srv?.TotalBytesSent ?? 0;
+        double heapMb = (srv?.ManagedHeapBytes ?? 0) / (1024.0 * 1024.0);
+        double rps = srv?.RequestsPerSecond ?? 0.0;
+        double mbpsOut = srv?.MbpsOut ?? 0.0;
+        double mbpsIn = srv?.MbpsIn ?? 0.0;
+        double avgLat = srv?.AvgLatencyMs ?? 0.0;
+        double p99Lat = srv?.P99LatencyMs ?? 0.0;
+        long cacheHits = live.Sites.Sum(s => s.Status?.CacheHits ?? 0);
+        double cacheRatio = srv?.CacheHitRatioPercent ?? 0.0;
+        int gen0 = srv?.Gen0Collections ?? 0;
+        int gen1 = srv?.Gen1Collections ?? 0;
+        int gen2 = srv?.Gen2Collections ?? 0;
+        int upstreamsCount = srv?.Upstreams.Count ?? live.ServerConfig.Upstreams.Count;
+
+        var ic = System.Globalization.CultureInfo.InvariantCulture;
+        var sb = new StringBuilder(1024);
+        sb.Append(string.Create(ic, $"{{\"isOnline\":{(live.IsServerOnline ? "true" : "false")},\"requests\":{reqs},\"activeConnections\":{conns},\"activeBindings\":{activeBindings},\"totalBytesSent\":{totalBytesSent},\"heapMb\":{heapMb:F2},\"rps\":{rps:F1},\"mbpsOut\":{mbpsOut:F2},\"mbpsIn\":{mbpsIn:F2},\"avgLatencyMs\":{avgLat:F2},\"p99LatencyMs\":{p99Lat:F2},\"cacheHits\":{cacheHits},\"cacheHitRatioPercent\":{cacheRatio:F1},\"gen0\":{gen0},\"gen1\":{gen1},\"gen2\":{gen2},\"upstreams\":{upstreamsCount},\"samples\":["));
+
+        IReadOnlyList<TelemetrySampleBucket> samples = srv?.RecentSamples ?? [];
+        for (int i = 0; i < samples.Count; i++)
+        {
+            TelemetrySampleBucket b = samples[i];
+            if (i > 0) sb.Append(',');
+            double bMbpsOut = (b.BytesSentPerSecond * 8.0) / 1_000_000.0;
+            sb.Append(string.Create(ic, $"{{\"ts\":{b.TimestampEpochSeconds},\"rps\":{b.RequestsPerSecond:F1},\"c2\":{b.Status2xxCount},\"c3\":{b.Status3xxCount},\"c4\":{b.Status4xxCount},\"c5\":{b.Status5xxCount},\"p99\":{b.P99LatencyMs:F2},\"mbpsOut\":{bMbpsOut:F2}}}"));
+        }
+
+        sb.Append("]}");
+        return sb.ToString();
+    }
+
+    private static string BuildRequestsSparklineSvg(ServerStatus? srvStatus, bool isOnline)
     {
         IReadOnlyList<TelemetrySampleBucket> samples = srvStatus?.RecentSamples ?? [];
-        if (samples.Count < 2)
+        var vals = new List<double>(samples.Count > 0 ? samples.Count : 2);
+        if (isOnline && samples.Count > 0)
         {
-            return """
-                <svg class="w-full h-full overflow-visible" preserveAspectRatio="none" viewBox="0 0 500 140">
-                    <line stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4" x1="0" x2="500" y1="35" y2="35"></line>
-                    <line stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4" x1="0" x2="500" y1="70" y2="70"></line>
-                    <line stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4" x1="0" x2="500" y1="105" y2="105"></line>
-                    <line stroke="#67f4b7" stroke-width="1.5" x1="0" x2="500" y1="132" y2="132"></line>
+            foreach (TelemetrySampleBucket b in samples)
+            {
+                int bucketSum = b.Status2xxCount + b.Status3xxCount + b.Status4xxCount + b.Status5xxCount;
+                vals.Add(b.RequestsPerSecond > 0 ? b.RequestsPerSecond : bucketSum);
+            }
+        }
+        else if (isOnline && srvStatus is not null)
+        {
+            vals.Add(srvStatus.RequestsPerSecond);
+        }
+
+        if (vals.Count == 1)
+        {
+            vals.Insert(0, vals[0]);
+        }
+
+        double maxVal = vals.Count > 0 ? vals.Max() : 0.0;
+        if (!isOnline || maxVal <= 0.0)
+        {
+            string headHtml = isOnline
+                ? "<circle id=\"spark-head\" cx=\"160\" cy=\"33\" r=\"2.2\" fill=\"#00f2fe\"></circle>"
+                : "<circle id=\"spark-head\" cx=\"160\" cy=\"33\" r=\"2.2\" fill=\"#00f2fe\" style=\"display:none;\"></circle>";
+            return $"""
+                <svg id="spark-svg" class="w-full h-full text-primary-container overflow-visible" fill="none" preserveAspectRatio="none" viewBox="0 0 160 36">
+                    <path id="spark-area" d="M0,33 L160,33 L160,36 L0,36 Z" fill="currentColor" fill-opacity="0.06"></path>
+                    <path id="spark-line" d="M0,33 L160,33" stroke="currentColor" stroke-opacity="0.45" stroke-linecap="round" stroke-width="1.8"></path>
+                    {headHtml}
                 </svg>
                 """;
         }
 
-        int maxVal = Math.Max(1, samples.Max(b => b.Status2xxCount + b.Status3xxCount + b.Status4xxCount + b.Status5xxCount));
-        var pts2xx = new StringBuilder("0,136 ");
-        var pts3xx = new StringBuilder("0,136 ");
-        var pts5xx = new StringBuilder();
-        double step = 500.0 / Math.Max(1, samples.Count - 1);
+        var ic = System.Globalization.CultureInfo.InvariantCulture;
+        var path = new StringBuilder(vals.Count * 12);
+        double step = 160.0 / Math.Max(1, vals.Count - 1);
+        double lastX = 160.0;
+        double lastY = 33.0;
 
-        for (int i = 0; i < samples.Count; i++)
+        for (int i = 0; i < vals.Count; i++)
         {
             double x = i * step;
-            TelemetrySampleBucket b = samples[i];
-            double y2 = 136 - Math.Clamp((b.Status2xxCount / (double)maxVal) * 115.0, 0, 120);
-            double y3 = 136 - Math.Clamp((b.Status3xxCount / (double)maxVal) * 115.0, 0, 120);
-            double y5 = 136 - Math.Clamp((b.Status5xxCount / (double)maxVal) * 115.0, 0, 120);
-            pts2xx.Append(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{x:F1},{y2:F1} "));
-            pts3xx.Append(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{x:F1},{y3:F1} "));
-            pts5xx.Append(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{x:F1},{y5:F1} "));
+            double y = 33.0 - Math.Clamp((vals[i] / maxVal) * 28.0, 0.0, 29.0);
+            path.Append(i == 0 ? 'M' : " L");
+            path.Append(string.Create(ic, $"{x:F1},{y:F1}"));
+            lastX = x;
+            lastY = y;
         }
 
-        string line2xx = pts2xx.ToString().Trim();
-        string area2xx = line2xx + " 500,136 0,136";
-        string line3xx = pts3xx.ToString().Trim();
-        string line5xx = pts5xx.ToString().Trim();
+        string lineD = path.ToString();
+        string areaD = lineD + " L160,36 L0,36 Z";
+        return $"""
+            <svg id="spark-svg" class="w-full h-full text-primary-container overflow-visible" fill="none" preserveAspectRatio="none" viewBox="0 0 160 36">
+                <path id="spark-area" class="kite-chart-fill" d="{areaD}" fill="currentColor" fill-opacity="0.12"></path>
+                <path id="spark-line" class="kite-svg-draw" pathLength="100" d="{lineD}" stroke="currentColor" stroke-linecap="round" stroke-width="2"></path>
+                <circle id="spark-head" cx="{lastX.ToString("F1", ic)}" cy="{lastY.ToString("F1", ic)}" r="2.4" fill="#00f2fe"></circle>
+            </svg>
+            """;
+    }
+
+    private static string BuildChartPeakLabel(ServerStatus? srvStatus)
+    {
+        IReadOnlyList<TelemetrySampleBucket> samples = srvStatus?.RecentSamples ?? [];
+        if (samples.Count == 0) return "0 req/bucket";
+        int peak = samples.Max(b => Math.Max(b.Status2xxCount, Math.Max(b.Status3xxCount, Math.Max(b.Status4xxCount, b.Status5xxCount))));
+        return peak > 0 ? $"peak {peak} req/bucket" : "0 req/bucket";
+    }
+
+    private static string BuildTelemetrySvgChart(ServerStatus? srvStatus, bool isOnline)
+    {
+        IReadOnlyList<TelemetrySampleBucket> rawSamples = srvStatus?.RecentSamples ?? [];
+        IReadOnlyList<TelemetrySampleBucket> samples = rawSamples.Count == 1
+            ? [rawSamples[0], rawSamples[0]]
+            : rawSamples;
+
+        var ic = System.Globalization.CultureInfo.InvariantCulture;
+        string emptyHintDisplay = (!isOnline || samples.Count == 0 || !samples.Any(b => b.RequestsPerSecond > 0 || b.Status2xxCount > 0 || b.Status3xxCount > 0 || b.Status4xxCount > 0 || b.Status5xxCount > 0))
+            ? string.Empty
+            : " style=\"display:none;\"";
+        string emptyHintText = isOnline
+            ? "Awaiting HTTP traffic across active listeners..."
+            : "Kite.Server offline — start daemon to capture live traffic";
+
+        string area2xx = "0,136 500,136";
+        string line2xx = "0,136 500,136";
+        string line3xx = "0,136 500,136";
+        string line4xx = "0,136 500,136";
+        string line5xx = "0,136 500,136";
+        string areaRps = "0,136 500,136";
+        string lineRps = "0,136 500,136";
+
+        if (samples.Count >= 2)
+        {
+            int maxVal = Math.Max(1, samples.Max(b => Math.Max(b.Status2xxCount, Math.Max(b.Status3xxCount, Math.Max(b.Status4xxCount, b.Status5xxCount)))));
+            double maxRps = Math.Max(0.1, samples.Max(b => b.RequestsPerSecond));
+            var pts2xx = new StringBuilder();
+            var pts3xx = new StringBuilder();
+            var pts4xx = new StringBuilder();
+            var pts5xx = new StringBuilder();
+            var ptsRps = new StringBuilder();
+            double step = 500.0 / Math.Max(1, samples.Count - 1);
+
+            for (int i = 0; i < samples.Count; i++)
+            {
+                double x = i * step;
+                TelemetrySampleBucket b = samples[i];
+                double y2 = 136 - Math.Clamp((b.Status2xxCount / (double)maxVal) * 116.0, 0, 120);
+                double y3 = 136 - Math.Clamp((b.Status3xxCount / (double)maxVal) * 116.0, 0, 120);
+                double y4 = 136 - Math.Clamp((b.Status4xxCount / (double)maxVal) * 116.0, 0, 120);
+                double y5 = 136 - Math.Clamp((b.Status5xxCount / (double)maxVal) * 116.0, 0, 120);
+                double yR = 136 - Math.Clamp((b.RequestsPerSecond / maxRps) * 116.0, 0, 120);
+                pts2xx.Append(string.Create(ic, $"{x:F1},{y2:F1} "));
+                pts3xx.Append(string.Create(ic, $"{x:F1},{y3:F1} "));
+                pts4xx.Append(string.Create(ic, $"{x:F1},{y4:F1} "));
+                pts5xx.Append(string.Create(ic, $"{x:F1},{y5:F1} "));
+                ptsRps.Append(string.Create(ic, $"{x:F1},{yR:F1} "));
+            }
+
+            line2xx = pts2xx.ToString().Trim();
+            area2xx = line2xx + " 500,136 0,136";
+            line3xx = pts3xx.ToString().Trim();
+            line4xx = pts4xx.ToString().Trim();
+            line5xx = pts5xx.ToString().Trim();
+            lineRps = ptsRps.ToString().Trim();
+            areaRps = lineRps + " 500,136 0,136";
+        }
 
         return $"""
-            <svg class="w-full h-full overflow-visible" preserveAspectRatio="none" viewBox="0 0 500 140">
+            <svg id="telemetry-chart-svg" class="w-full h-full overflow-visible" preserveAspectRatio="none" viewBox="0 0 500 140">
                 <line stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4" x1="0" x2="500" y1="35" y2="35"></line>
                 <line stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4" x1="0" x2="500" y1="70" y2="70"></line>
                 <line stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4" x1="0" x2="500" y1="105" y2="105"></line>
-                <polygon points="{area2xx}" fill="rgba(103, 244, 183, 0.16)"></polygon>
-                <polyline points="{line2xx}" fill="none" stroke="#67f4b7" stroke-width="2"></polyline>
-                <polyline points="{line3xx}" fill="none" stroke="#00f2fe" stroke-width="1.5"></polyline>
-                <polyline points="{line5xx}" fill="none" stroke="#ffb4ab" stroke-dasharray="3 2" stroke-width="1.5"></polyline>
+                <polygon id="chart-area-2xx" class="kite-chart-fill" points="{area2xx}" fill="rgba(103, 244, 183, 0.16)"></polygon>
+                <polyline id="chart-line-2xx" class="kite-svg-draw" pathLength="100" points="{line2xx}" fill="none" stroke="#67f4b7" stroke-width="2"></polyline>
+                <polyline id="chart-line-3xx" class="kite-svg-draw" pathLength="100" points="{line3xx}" fill="none" stroke="#00f2fe" stroke-width="1.5"></polyline>
+                <polyline id="chart-line-4xx" class="kite-svg-draw" pathLength="100" points="{line4xx}" fill="none" stroke="#dcb8ff" stroke-width="1.5"></polyline>
+                <polyline id="chart-line-5xx" points="{line5xx}" fill="none" stroke="#ffb4ab" stroke-dasharray="3 2" stroke-width="1.5"></polyline>
+                <polygon id="chart-area-rps" points="{areaRps}" fill="rgba(0, 242, 254, 0.14)" style="display:none;"></polygon>
+                <polyline id="chart-line-rps" points="{lineRps}" fill="none" stroke="#00f2fe" stroke-width="2.2" style="display:none;"></polyline>
+                <line id="chart-crosshair" x1="0" x2="0" y1="0" y2="140" stroke="rgba(0, 242, 254, 0.55)" stroke-dasharray="2 2" stroke-width="1" style="display:none;"></line>
             </svg>
+            <div id="chart-empty-hint" class="absolute inset-0 flex items-center justify-center font-label-code-sm text-on-surface-variant/70 pointer-events-none"{emptyHintDisplay}>{emptyHintText}</div>
             """;
     }
 

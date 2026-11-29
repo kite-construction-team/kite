@@ -334,6 +334,7 @@ public static class KiteEmbeddedStyles
         .obsidian-card {
             background-color: #1b1b1f;
             border: 1px solid rgba(255, 255, 255, 0.08);
+            transition: border-color 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s cubic-bezier(0.22, 1, 0.36, 1), transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.2s ease;
         }
         .obsidian-glass {
             background-color: rgba(31, 31, 35, 0.85);
@@ -342,7 +343,12 @@ public static class KiteEmbeddedStyles
         }
         .obsidian-card-interactive:hover {
             background-color: rgba(42, 41, 46, 0.88);
-            border-color: rgba(0, 242, 254, 0.30);
+            border-color: rgba(0, 242, 254, 0.34);
+            transform: translateY(-2px);
+            box-shadow: 0 8px 24px -6px rgba(0, 242, 254, 0.16), 0 0 0 1px rgba(0, 242, 254, 0.14);
+        }
+        .obsidian-card-interactive:active {
+            transform: translateY(0);
         }
         .laser-edge-cyan {
             box-shadow: 0 0 12px -2px rgba(0, 242, 254, 0.25), inset 0 0 0 1px rgba(0, 242, 254, 0.55);
@@ -352,19 +358,22 @@ public static class KiteEmbeddedStyles
             border: 1px solid #00f2fe;
             color: #00f2fe;
             font-weight: 600;
-            transition: all 0.15s ease;
+            transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.18s ease, transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
         }
         .cyber-btn-primary:hover {
             background-color: #00f2fe;
             color: #002022;
             box-shadow: 0 0 14px rgba(0, 242, 254, 0.45);
         }
+        .cyber-btn-primary:active, .cyber-btn-solid:active, .cyber-btn-secondary:active, .cyber-btn-danger:active {
+            transform: scale(0.97);
+        }
         .cyber-btn-solid {
             background-color: #00f2fe;
             color: #002022;
             font-weight: 600;
             box-shadow: 0 0 12px rgba(0, 242, 254, 0.35);
-            transition: all 0.15s ease;
+            transition: box-shadow 0.18s ease, filter 0.16s ease, transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
         }
         .cyber-btn-solid:hover {
             box-shadow: 0 0 18px rgba(0, 242, 254, 0.60);
@@ -374,7 +383,7 @@ public static class KiteEmbeddedStyles
             background-color: rgba(255, 255, 255, 0.04);
             border: 1px solid rgba(255, 255, 255, 0.10);
             color: #e4e1e7;
-            transition: all 0.15s ease;
+            transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
         }
         .cyber-btn-secondary:hover {
             background-color: #2a292e;
@@ -384,11 +393,12 @@ public static class KiteEmbeddedStyles
             background-color: rgba(239, 68, 68, 0.12);
             border: 1px solid rgba(239, 68, 68, 0.40);
             color: #ffb4ab;
-            transition: all 0.15s ease;
+            transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.18s ease, transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
         }
         .cyber-btn-danger:hover {
             background-color: #93000a;
             color: #ffdad6;
+            box-shadow: 0 0 12px rgba(239, 68, 68, 0.35);
         }
 
         /* Inputs & Tables */
@@ -398,6 +408,7 @@ public static class KiteEmbeddedStyles
             color: #e4e1e7;
             font-family: var(--font-mono);
             font-size: 11px;
+            transition: border-color 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease;
             padding: 0.375rem 0.625rem;
             border-radius: 0.25rem;
             width: 100%;
@@ -412,12 +423,16 @@ public static class KiteEmbeddedStyles
             box-shadow: 0 0 0 1px rgba(0, 242, 254, 0.35);
         }
         table { width: 100%; border-collapse: collapse; }
-        tbody tr { border-bottom: 1px solid rgba(255, 255, 255, 0.04); }
+        tbody tr {
+            border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+            transition: background-color 0.14s ease, box-shadow 0.16s ease;
+        }
         tbody tr:last-child { border-bottom-width: 0; }
         .row-selected {
             background-color: rgba(42, 41, 46, 0.65);
             box-shadow: inset 2px 0 0 0 #00f2fe;
         }
+        .bg-surface-container-lowest\/85 { background-color: rgba(14, 14, 18, 0.87); }
 
         /* Utilities */
         .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -453,7 +468,159 @@ public static class KiteEmbeddedStyles
         .svg-icon { width: 16px; height: 16px; display: inline-block; vertical-align: middle; flex-shrink: 0; }
         .svg-icon-sm { width: 13px; height: 13px; display: inline-block; vertical-align: middle; flex-shrink: 0; }
         .svg-icon-lg { width: 20px; height: 20px; display: inline-block; vertical-align: middle; flex-shrink: 0; }
-        @keyframes pulse-glow { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+        /* Obsidian Telemetry Animation System */
+        @keyframes pulse-glow {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.45; transform: scale(0.88); }
+        }
+        @keyframes dot-beacon {
+            0% { box-shadow: 0 0 6px currentColor, 0 0 0 0 rgba(103, 244, 183, 0.55); }
+            70% { box-shadow: 0 0 8px currentColor, 0 0 0 6px rgba(103, 244, 183, 0); }
+            100% { box-shadow: 0 0 6px currentColor, 0 0 0 0 rgba(103, 244, 183, 0); }
+        }
+        @keyframes obsidian-enter {
+            0% { opacity: 0; transform: translateY(8px); }
+            100% { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes backdrop-in {
+            0% { opacity: 0; }
+            100% { opacity: 1; }
+        }
+        @keyframes modal-pop {
+            0% { opacity: 0; transform: scale(0.96) translateY(8px); }
+            100% { opacity: 1; transform: scale(1) translateY(0); }
+        }
+        @keyframes drawer-slide-in {
+            0% { opacity: 0; transform: translateX(22px); }
+            100% { opacity: 1; transform: translateX(0); }
+        }
+        @keyframes svg-stroke-draw {
+            0% { stroke-dashoffset: 100; opacity: 0.35; }
+            100% { stroke-dashoffset: 0; opacity: 1; }
+        }
+        @keyframes chart-area-fade {
+            0% { opacity: 0; }
+            100% { opacity: 1; }
+        }
+        @keyframes eq-bar-shimmer {
+            0%, 100% { opacity: 1; transform: scaleY(1); }
+            50% { opacity: 0.55; transform: scaleY(0.76); }
+        }
+        @keyframes laser-sweep {
+            0% { transform: translateX(-60%); opacity: 0.35; }
+            50% { opacity: 1; }
+            100% { transform: translateX(60%); opacity: 0.35; }
+        }
+        @keyframes kpi-flash {
+            0% { color: #00f2fe; text-shadow: 0 0 14px rgba(0, 242, 254, 0.75); transform: scale(1.03); }
+            100% { text-shadow: none; transform: scale(1); }
+        }
+        @keyframes flash-slide-in {
+            0% { opacity: 0; transform: translateY(-6px); box-shadow: 0 0 22px rgba(0, 242, 254, 0.45); }
+            100% { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes row-enter {
+            0% { opacity: 0; transform: translateX(-6px); background-color: rgba(0, 242, 254, 0.08); }
+            100% { opacity: 1; transform: translateX(0); }
+        }
+
         .animate-pulse { animation: pulse-glow 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+        .dot-emerald.animate-pulse {
+            color: #67f4b7;
+            animation: pulse-glow 2s cubic-bezier(0.4, 0, 0.6, 1) infinite, dot-beacon 2.2s ease-out infinite;
+        }
+
+        /* Staggered Telemetry Section Entrances (compositor-only, non-blocking) */
+        main > div > * {
+            animation: obsidian-enter 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        main > div > *:nth-child(2) { animation-delay: 0.03s; }
+        main > div > *:nth-child(3) { animation-delay: 0.06s; }
+        main > div > *:nth-child(4) { animation-delay: 0.09s; }
+        main > div > *:nth-child(5) { animation-delay: 0.12s; }
+        main > div > *:nth-child(n+6) { animation-delay: 0.15s; }
+
+        /* Shell Chrome & Navigation Micro-Interactions */
+        header a, aside a {
+            transition: background-color 0.15s ease, color 0.15s ease, transform 0.15s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.15s ease;
+        }
+        .kite-brand-badge {
+            transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.2s ease;
+        }
+        .kite-brand-badge:hover {
+            transform: scale(1.06);
+            box-shadow: 0 0 16px rgba(0, 242, 254, 0.38) !important;
+        }
+        .kite-nav-link:hover {
+            transform: translateX(2px);
+        }
+        .request-item {
+            transition: background-color 0.14s ease, transform 0.14s ease, border-color 0.14s ease;
+        }
+        .request-item:hover {
+            transform: translateX(2px);
+        }
+
+        /* Modal Overlays & Slide-Over Inspector */
+        [id^="modal-"].flex,
+        #thread-modal.flex,
+        #stdout-modal.flex {
+            backdrop-filter: blur(8px);
+            animation: backdrop-in 0.16s ease-out both;
+        }
+        [id^="modal-"].flex > div,
+        #thread-modal.flex > div,
+        #stdout-modal.flex > div {
+            animation: modal-pop 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+        #inspector-panel.flex {
+            animation: drawer-slide-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+
+        /* Telemetry Charts, Equalizer Bars, Progress & Laser Accents */
+        .kite-svg-draw {
+            stroke-dasharray: 100;
+            stroke-dashoffset: 0;
+            animation: svg-stroke-draw 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+        .kite-chart-fill {
+            animation: chart-area-fade 0.45s ease-out both;
+        }
+        .kite-eq-bar {
+            transform-origin: bottom;
+            animation: eq-bar-shimmer 2.1s ease-in-out infinite;
+        }
+        .kite-progress-bar {
+            transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .kite-laser-scan {
+            position: relative;
+            overflow: hidden;
+        }
+        .kite-laser-scan::after {
+            content: "";
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(90deg, transparent 0%, rgba(224, 253, 255, 0.9) 50%, transparent 100%);
+            animation: laser-sweep 3.2s ease-in-out infinite;
+        }
+        .kite-flash-banner {
+            animation: flash-slide-in 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+        }
+        .kpi-tick {
+            display: inline-block;
+            animation: kpi-flash 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .kite-row-enter {
+            animation: row-enter 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, ::before, ::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
         """;
 }

@@ -237,6 +237,7 @@ public sealed class KiteManagementService
     {
         long hash = 17;
         hash = (hash * 31) + File.GetLastWriteTimeUtc(_layout.ServerConfigPath).Ticks;
+        hash = (hash * 31) + File.GetLastWriteTimeUtc(_layout.ServerStatusPath).Ticks;
         hash = (hash * 31) + Directory.GetLastWriteTimeUtc(_layout.PoolsConfigDirectory).Ticks;
         hash = (hash * 31) + Directory.GetLastWriteTimeUtc(_layout.SitesConfigDirectory).Ticks;
         return hash;

@@ -40,7 +40,7 @@ public sealed partial class KiteInMemoryHost
                         Service: <strong id="ls-endpoint-label">{Enc(endpointDisplay)}</strong>
                     </span>
                     <button type="button" onclick="toggleLogsTail()" id="ls-tail-btn" class="cyber-btn-secondary px-3 py-1.5 rounded flex items-center gap-1.5">
-                        <span id="ls-tail-dot" class="dot-emerald"></span>
+                        <span id="ls-tail-dot" class="dot-emerald animate-pulse"></span>
                         <span id="ls-tail-text">Live Tail: ON</span>
                     </button>
                 </div>
@@ -213,18 +213,20 @@ public sealed partial class KiteInMemoryHost
                     return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
                 }
 
-                function renderLogRows() {
+                function renderLogRows(animateNewCount) {
                     const tbody = document.getElementById('ls-rows');
                     if (!tbody) return;
                     if (!lsRecords || lsRecords.length === 0) {
                         tbody.innerHTML = '<tr><td colspan="5" class="py-6 px-4 text-center text-on-surface-variant">No log records matched current filter. Hosted apps can log via stdout/stderr, POST /v1/ingest (NDJSON), or POST /v1/logs (OTLP).</td></tr>';
                         return;
                     }
+                    const animLimit = Number(animateNewCount || 0);
                     let html = '';
                     for (let i = 0; i < lsRecords.length; i++) {
                         const r = lsRecords[i];
                         const isErr = r.level === 'Error' || r.level === 'Fatal';
-                        const rowCls = isErr ? 'bg-error-container/10 hover:bg-error-container/20 border-b border-surface-variant/40' : 'hover:bg-surface-container/60 border-b border-surface-variant/30';
+                        const animCls = i < animLimit ? ' kite-row-enter' : '';
+                        const rowCls = (isErr ? 'bg-error-container/10 hover:bg-error-container/20 border-b border-surface-variant/40' : 'hover:bg-surface-container/60 border-b border-surface-variant/30') + animCls;
                         let attrHtml = '';
                         if (r.attributes) {
                             const entries = Object.entries(r.attributes);
@@ -304,18 +306,27 @@ public sealed partial class KiteInMemoryHost
                     return (b / (1024 * 1024)).toFixed(2) + ' MB';
                 }
 
+                function lsPulseKpi(id, nextText) {
+                    const el = document.getElementById(id);
+                    if (!el || el.innerText === nextText) return;
+                    el.innerText = nextText;
+                    el.classList.remove('kpi-tick');
+                    void el.offsetWidth;
+                    el.classList.add('kpi-tick');
+                }
+
                 function updateLogStatsDom(data) {
                     if (!data) return;
                     const s = data.stats;
                     if (s) {
-                        document.getElementById('ls-kpi-records').innerText = Number(s.totalRecords || 0).toLocaleString();
+                        lsPulseKpi('ls-kpi-records', Number(s.totalRecords || 0).toLocaleString());
                         document.getElementById('ls-kpi-subrecords').innerText = `${s.activeHotRecords || 0} hot • ${s.droppedRecords || 0} dropped • seq #${s.latestSeq || 0}`;
                         document.getElementById('ls-kpi-disk').innerHTML = `${lsFormatBytes(s.compressedBytes || 0)} <span class="text-sm text-tertiary-container">(${Number(s.compressionRatio || 1).toFixed(2)}x)</span>`;
                         document.getElementById('ls-kpi-raw').innerText = `${lsFormatBytes(s.rawBytes || 0)} raw across ${s.segmentCount || 0} seg / ${s.blockCount || 0} blk`;
                     }
                     const touched = (data.scannedBlocks || 0) + (data.skippedBlocks || 0);
                     const pct = touched > 0 ? ((data.skippedBlocks || 0) * 100 / touched).toFixed(0) : '0';
-                    document.getElementById('ls-kpi-latency').innerText = `${Number(data.queryDurationMs || 0).toFixed(2)} ms`;
+                    lsPulseKpi('ls-kpi-latency', `${Number(data.queryDurationMs || 0).toFixed(2)} ms`);
                     document.getElementById('ls-kpi-blocks').innerText = `${data.scannedBlocks || 0} read / ${data.skippedBlocks || 0} skipped (${pct}% pruned)`;
                     document.getElementById('ls-match-summary').innerText = `Showing ${lsRecords.length} record(s) • Cursor seq #${lsLastSeq}`;
                 }
@@ -328,9 +339,11 @@ public sealed partial class KiteInMemoryHost
                         const resp = await fetch('/api/logs/query?' + qs);
                         if (!resp.ok) return;
                         const data = await resp.json();
+                        let animateNewCount = 0;
                         if (fullReset) {
                             lsRecords = data.records || [];
                             if (data.nextAfterSeq > 0) lsLastSeq = data.nextAfterSeq;
+                            animateNewCount = Math.min(lsRecords.length, 15);
                         } else {
                             const incoming = data.records || [];
                             if (incoming.length > 0) {
@@ -339,9 +352,12 @@ public sealed partial class KiteInMemoryHost
                                     if (incoming[i].seq > lsLastSeq) lsLastSeq = incoming[i].seq;
                                 }
                                 if (lsRecords.length > 500) lsRecords.length = 500;
+                                animateNewCount = incoming.length;
                             }
                         }
-                        renderLogRows();
+                        if (fullReset || animateNewCount > 0) {
+                            renderLogRows(animateNewCount);
+                        }
                         updateLogStatsDom(data);
                     } catch {
                     } finally {
@@ -353,10 +369,10 @@ public sealed partial class KiteInMemoryHost
                     lsTailEnabled = !lsTailEnabled;
                     document.getElementById('ls-tail-text').innerText = lsTailEnabled ? 'Live Tail: ON' : 'Live Tail: PAUSED';
                     const dot = document.getElementById('ls-tail-dot');
-                    dot.className = lsTailEnabled ? 'dot-emerald' : 'dot-crimson';
+                    dot.className = lsTailEnabled ? 'dot-emerald animate-pulse' : 'dot-crimson';
                 }
 
-                renderLogRows();
+                renderLogRows(12);
                 setInterval(() => { if (lsTailEnabled) refreshLogQuery(false); }, 1000);
             </script>
             """);

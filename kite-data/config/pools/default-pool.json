@@ -4,14 +4,20 @@
   "id": "default-pool",
   "name": "Default Application Pool",
   "desiredState": "Started",
-  "recycleVersion": 2,
+  "recycleVersion": 3,
   "processModel": {
     "workerCount": 2,
+    "minWorkers": 1,
+    "maxWorkers": 4,
+    "scaleUpConcurrencyThreshold": 20,
+    "scaleDownIdleSeconds": 120,
+    "useUnixDomainSocket": false,
     "idleTimeoutMinutes": 20,
     "identity": "ApplicationPoolIdentity",
     "gcMode": "DatasServer",
     "startMode": "AlwaysRunning",
-    "environmentVariables": {}
+    "environmentVariables": {},
+    "sidecars": []
   },
   "recycling": {
     "periodicRestartMinutes": 1740,

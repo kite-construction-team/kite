@@ -32,7 +32,7 @@ public sealed class KiteMainForm : Form
         _customUserDataFolder = customUserDataFolder;
         _bridge = new WebView2InMemoryBridge(_inMemoryHost);
 
-        Text = "Kite Manager Studio v10.0 — Obsidian Telemetry";
+        Text = $"Kite Manager Studio v{KiteInMemoryHost.AppVersion} — Obsidian Telemetry";
         Width = 1440;
         Height = 900;
         MinimumSize = new Size(1024, 680);
@@ -67,7 +67,7 @@ public sealed class KiteMainForm : Form
 
         _trayIcon = new NotifyIcon
         {
-            Text = "Kite Manager Studio v10.0 (.NET 10)",
+            Text = $"Kite Manager Studio v{KiteInMemoryHost.AppVersion} (.NET 10)",
             Icon = _ownedAppIcon ?? SystemIcons.Application,
             ContextMenuStrip = _trayMenu,
             Visible = true
