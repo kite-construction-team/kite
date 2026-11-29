@@ -52,7 +52,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.1.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.2.0";
     }
 
     public void SwitchWorkspace(string kiteHomePath)
@@ -532,6 +532,23 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                         {
                             cfg.Observability.AccessLogFormat = fmt;
                         }
+                    }
+
+                    if (string.Equals(form.GetValueOrDefault("inlineAdminUiFieldsPresent"), "true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cfg.AdminUi.Enabled = string.Equals(form.GetValueOrDefault("adminUiEnabled"), "true", StringComparison.OrdinalIgnoreCase);
+                        if (int.TryParse(form.GetValueOrDefault("adminUiPort"), out int aPort) && aPort is > 0 and <= 65535)
+                        {
+                            cfg.AdminUi.Port = aPort;
+                        }
+                        string user = form.GetValueOrDefault("adminUiUsername", "").Trim();
+                        cfg.AdminUi.BasicAuthUsername = string.IsNullOrEmpty(user) ? null : user;
+                        string pass = form.GetValueOrDefault("adminUiPassword", "");
+                        if (!string.IsNullOrEmpty(pass))
+                        {
+                            cfg.AdminUi.BasicAuthPassword = pass;
+                        }
+                        cfg.AdminUi.EnableSessionCookie = string.Equals(form.GetValueOrDefault("adminUiSessionCookie"), "true", StringComparison.OrdinalIgnoreCase);
                     }
                 }, ct).ConfigureAwait(false);
 

@@ -1,32 +1,33 @@
-# Kite Edge Server & Polyglot Application Host
+# Kite
 
-**Kite** is a zero-dependency-bloat, `.NET 10`-native HTTP/1.1, HTTP/2, HTTP/3 (QUIC), TLS/ACME, L4 SNI proxy, API gateway, and polyglot process manager paired with an offline-first **Obsidian Telemetry Desktop Studio** (`Kite.Desktop.WinForms` + WebView2) and a cross-platform CLI (`kite`).
+Kite is a `.NET 10` web server, reverse proxy, TLS/ACME gateway, and polyglot process supervisor built on Kestrel.
 
-Because Kite unifies static file serving, reverse proxying, polyglot process supervision (Python, Node.js, Go, .NET), manual/ACME/On-Demand TLS, and multi-node Redis state in one engine, this guide is structured in **cascading layers of complexity**—and **intentionally repeats critical rules (`KITE_HOME`, config layout, hot-reload, `{port}` injection, and debugging commands)** at every layer so you never get stuck guessing why something didn't match or reload.
-
----
-
-## Table of Contents
-
-0. [Installation (Windows, macOS, Linux)](#0-installation-windows-macos-linux)
-1. [The 5 Things You Will Need Everywhere (Read Once, Remember Always)](#1-the-5-things-you-will-need-everywhere)
-2. [Level 1 — Polyglot Quick Start (Static, .NET, Node.js, Python)](#2-level-1--polyglot-quick-start)
-3. [Level 2 — Serving Static Files, Caching, Compression & SPAs](#3-level-2--serving-static-files)
-4. [Level 3 — Serving Dynamic Apps (Out-of-Process, .NET IPC, Reverse Proxy & API Gateway)](#4-level-3--serving-dynamic-apps)
-5. [Level 4 — Configuring Certificates (Manual PFX, SNI, HSTS & mTLS)](#5-level-4--configuring-certificates)
-6. [Level 5 — Configuring Auto TLS (ACME v2 HTTP-01 / TLS-ALPN-01 / DNS-01 & On-Demand TLS)](#6-level-5--configuring-auto-tls)
-7. [Level 6 — Configuring Distributed State & Production Operations (Redis, WAF, OTLP, Importers)](#7-level-6--configuring-distributed-state--production-operations)
-8. [CLI & Troubleshooting Cheat Sheet](#8-cli--troubleshooting-cheat-sheet)
-9. [Performance & TechEmpower Benchmark Results](#9-performance--techempower-benchmark-results)
+It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to operate—isolated application pools with overlapped recycling and scale-to-zero, automatic Let's Encrypt / On-Demand TLS, declarative gateway routing, and an indexed log store—without external daemon dependencies or opaque binary state. Everything is driven by plain JSON files in a single directory (`KITE_HOME`), a cross-platform CLI (`kite`), and an optional zero-port desktop UI on Windows (`Kite.Desktop.WinForms` + WebView2).
 
 ---
 
-## 0. Installation (Windows, macOS, Linux)
+## Contents
 
-Self-contained release bundles include both the **`kite` CLI** and **`kite-server` (`Kite.Server`)** with no `.NET 10` runtime prerequisite.
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Core Concepts (`KITE_HOME`, Sites vs. Pools, Hot Reload)](#core-concepts)
+- [Static Files, Caching, Compression & SPAs](#static-files-caching-compression--spas)
+- [Dynamic Apps, Worker Pools & API Gateway](#dynamic-apps-worker-pools--api-gateway)
+- [TLS, Certificates & HTTP/3](#tls-certificates--http3)
+- [Automatic HTTPS (ACME v2 & On-Demand TLS)](#automatic-https-acme-v2--on-demand-tls)
+- [Production Operations (Redis, WAF, Observability, Log Store & Mesh)](#production-operations)
+- [CLI Reference & Troubleshooting](#cli-reference--troubleshooting)
+- [Performance & TechEmpower Benchmarks](#performance--techempower-benchmarks)
+- [Development & Test Suite](#development--test-suite)
+
+---
+
+## Installation
+
+Release archives are self-contained and bundle both **`kite`** (the CLI) and **`kite-server`** (`Kite.Server`). You do not need a `.NET 10` runtime installed on the target machine.
 
 ### Windows
-- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.0.0)):
+- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.2.0)):
   ```powershell
   winget install KiteConstructionTeam.Kite
   ```
@@ -40,22 +41,22 @@ Self-contained release bundles include both the **`kite` CLI** and **`kite-serve
   ```bash
   brew install kite-construction-team/tap/kite
   ```
-  Run Kite as a background macOS `launchd` service (`KITE_HOME=$(brew --prefix)/var/kite`):
+  To run Kite as a background `launchd` service (`KITE_HOME=$(brew --prefix)/var/kite`):
   ```bash
   brew services start kite
   ```
 
 ### Linux
-- **Bash install script** ([`scripts/install.sh`](./scripts/install.sh)):
+- **Install script** ([`scripts/install.sh`](./scripts/install.sh)):
   ```bash
   # User-local install (~/.local/share/kite/app + ~/.local/bin)
   curl -fsSL https://raw.githubusercontent.com/kite-construction-team/kite/main/scripts/install.sh | bash
 
-  # System-wide install (/opt/kite + /usr/local/bin + systemd service + :80/:443 capability)
+  # System-wide install (/opt/kite + /usr/local/bin + systemd unit + CAP_NET_BIND_SERVICE for :80/:443)
   curl -fsSL https://raw.githubusercontent.com/kite-construction-team/kite/main/scripts/install.sh | sudo bash -s -- --with-systemd --grant-low-ports
   ```
 
-### Post-Install Verification
+### Verify the install
 ```bash
 kite --version
 kite paths
@@ -64,116 +65,119 @@ kite init && kite run
 
 ---
 
-## 1. The 5 Things You Will Need Everywhere
+## Quick Start
 
-1. **Where your config lives (`KITE_HOME`)**:
-   Kite resolves its data directory (`KITE_HOME`) in this exact priority order:
-   1. `--home <path>` CLI argument
-   2. `KITE_HOME` environment variable
-   3. Nearest `.kite/` directory walking upward from the current working directory (initialize one with `kite init`)
-   4. `<repo-root>/kite-data` (automatically used when running inside a directory tree containing `Kite.slnx`)
-   5. OS & privilege-aware default:
-      - **Windows**: `%LOCALAPPDATA%\Kite\kite-data` (or `%ProgramData%\Kite\kite-data` when running as a Windows Service)
-      - **macOS**: `~/Library/Application Support/Kite/kite-data` (or `/var/lib/kite` when running as root; Homebrew service uses `$(brew --prefix)/var/kite`)
-      - **Linux**: `$XDG_DATA_HOME/kite/kite-data` (`~/.local/share/kite/kite-data`) for users, or `/var/lib/kite` when running as root / `systemd`
-
-   Inside `KITE_HOME`, every resource has a fixed location:
-   ```text
-   <KITE_HOME>/
-   ├── config/
-   │   ├── server.json            # Global Kestrel, HTTP/3, Upstreams, TCP Streams, Redis, Server-level Features
-   │   ├── pools/<poolId>.json    # Process runtime, WorkerCount, Autoscale Min/Max, Env Vars, Recycling, Sidecars
-   │   ├── sites/<siteId>.json    # Bindings (ports/hosts/PFX), Apps, VirtualDirs, Site-level Features & Routes
-   │   ├── certs/                 # ACME account (acme-account.json) & auto-provisioned <domain>.pfx certificates
-   │   └── .history/              # Automatic timestamped snapshots before every save/import (for rollback)
-   ├── plugins/                   # Drop-in C# IKiteEdgeMiddleware assemblies
-   ├── state/                     # Runtime *.status.json telemetry snapshots published by Kite.Server
-   └── logs/                      # W3C/NDJSON access logs, FREB traces (logs/freb), and crash dumps
-   ```
-
-2. **Sites vs. Pools (Never mix these up)**:
-   - **Site (`config/sites/<id>.json`)**: Owns *network & HTTP concerns* — `bindings` (`protocol`, `ipAddress`, `port`, `host`, `tls`), `rootApplication.physicalPath`, `hostingMode`, `executable`/`arguments`, `routes`, WAF, auth, rate limits, and TLS policies.
-   - **Application Pool (`config/pools/<id>.json`)**: Owns *OS process & scaling concerns* — `workerCount`, `minWorkers`/`maxWorkers`, `useUnixDomainSocket`, `startMode` (`AlwaysRunning`/`OnDemand`), `gcMode` (`DatasServer`/`Server`/`Workstation`), `environmentVariables`, `recycling`, and `sidecars`.
-   - Every site (`rootApplication.poolId`) and nested application points to a Pool ID.
-
-3. **Locked Config Schema (`"configVersion": "1.0"`), CamelCase JSON & Instant Hot-Reload**:
-   - Every `config/server.json`, `config/pools/*.json`, and `config/sites/*.json` file is locked to `"configVersion": "1.0"` (enforced by generated v1 JSON Schemas, `KiteManagementService`, `FileSystemConfigMonitor`, and `kite validate`).
-   - All JSON uses **camelCase** keys and **string enums** (e.g., `"Started"`, `"OutOfProcessProxy"`, `"Http01"`). Trailing commas and `//` comments are tolerated on read.
-   - Every save writes atomically (`.tmp` + rename) and triggers a `FileSystemWatcher` + SHA-256 hash check, hot-reloading Kite's pipeline, pools, and listeners—while automatically saving a restore point in `config/.history/`.
-
-4. **Site Feature Inheritance (`features.inheritServerDefaults`)**:
-   - By default, a Site has `"inheritServerDefaults": true`, meaning it inherits everything in `server.json` → `features` (URL Rewrite, Auth, WAF, ACME, Rate Limits, Headers, etc.).
-   - If you add custom Site rules or overrides in `config/sites/<id>.json`, make sure `"inheritServerDefaults": false` inside that site's `"features"` block (the Desktop UI does this for you automatically when saving site-level rules).
-
-5. **Your Trial-and-Error Lifesavers (Run these before guessing)**:
-   ```bash
-   dotnet run --project src/Kite.Cli -- validate --home ./kite-data
-   dotnet run --project src/Kite.Cli -- route-test https://api.example.com/v1/users --home ./kite-data
-   dotnet run --project src/Kite.Cli -- history --home ./kite-data
-   dotnet run --project src/Kite.Cli -- rollback <snapshotId> --home ./kite-data
-   dotnet run --project src/Kite.Cli -- logs --site default-site --tail --home ./kite-data
-   ```
-   Or in **Kite Desktop Studio**, use **🧪 Debugger**, **🕒 History**, **View W3C Access Logs**, **📋 FREB Inspector**, and **📜 Stdout** on any worker row.
-
----
-
-## 2. Level 1 — Polyglot Quick Start
-
-### Option A: Launch the Windows Desktop Studio (GUI + Engine)
+### Option A: Windows Desktop Studio (GUI + Engine)
+If you are building from source on Windows:
 ```bash
 dotnet build Kite.slnx
 dotnet run --project src/Kite.Desktop.WinForms
 ```
-- Uses zero-port WebView2 (`http://kite.localhost`) backed directly by `KiteInMemoryHost`.
-- On first boot, seeds `kite-data/config/server.json`, `config/pools/default-pool.json`, and `config/sites/default-site.json` listening on standard HTTP `:80` and HTTPS `:443` (with a dev certificate). If `:80` or `:443` is busy (e.g., IIS/nginx) or blocked by OS privileges, Kite automatically falls back to `:8080` / `:8443` and prints the active fallback mapping.
-- Manage Sites, Pools, Raw JSON / 17 Feature Modules, Live Worker Stdout, Config History, Legacy Config Imports, and the Pipeline Debugger visually.
+Studio hosts its UI inside WebView2 over an in-memory bridge (`http://kite.localhost` -> `KiteInMemoryHost`), opening zero local management TCP ports.
+
+On first launch, Kite seeds `kite-data/config/server.json`, `config/pools/default-pool.json`, and `config/sites/default-site.json` bound to `:80` and `:443` (with a local development certificate). If `:80` or `:443` is already taken by IIS/nginx or restricted by OS permissions, Kite falls back to `:8080` / `:8443` and logs the active mapping.
 
 ![Kite Manager Studio — Dashboard & Live Telemetry](./docs/images/studio-dashboard.png)
 
-### Option B: Launch Headless Server (`kite run`) (Windows / Linux / Docker)
+### Option B: Headless Server (Windows, macOS, Linux, Docker)
 ```bash
+kite run --home ./kite-data
+# Or from a source checkout:
 dotnet run --project src/Kite.Cli -- run --home ./kite-data
 ```
-To expose the Obsidian Web Studio over loopback HTTP or Unix Domain Socket in headless/Linux environments:
+On Linux, macOS, or remote servers where WebView2 isn't available, `KiteInMemoryHost` can be served over a loopback Kestrel listener (`HeadlessAdminHost`) protected by HTTP Basic Auth and an HMAC-signed `HttpOnly; SameSite=Strict` session cookie:
 ```bash
-dotnet run --project src/Kite.Cli -- run --home ./kite-data --admin-port 9090 --admin-token "my-secret-token"
+kite run --home ./kite-data --admin-port 9090 --admin-basic "admin:change-me"
 ```
-Then open `http://127.0.0.1:9090` (with `Authorization: Bearer my-secret-token`).
+Open `http://127.0.0.1:9090` in any browser (or forward it over SSH via `ssh -L 9090:127.0.0.1:9090 user@server`). Entering your credentials in the browser prompt—or signing in through the web login form at `/__kite/admin/login` (which also accepts `--admin-token`)—sets an `HttpOnly` session cookie so CSS, live telemetry, and form actions authenticate automatically.
 
-### Included Polyglot Samples
-All four ready-to-run workloads live under [`samples/`](./samples):
+You can also persist the headless Studio settings inside `config/server.json` (so `kite run` / `systemd` / `brew services` starts it automatically) or launch it standalone against an existing `KITE_HOME` via `kite admin`:
+```json
+"adminUi": {
+  "enabled": true,
+  "port": 9090,
+  "listenHost": "127.0.0.1",
+  "basicAuthUsername": "admin",
+  "basicAuthPassword": "change-me",
+  "enableSessionCookie": true,
+  "sessionCookieMaxAgeSeconds": 28800
+}
+```
 
-| Sample Directory | Runtime | `hostingMode` | Key Highlight |
+### Included Sample Workloads
+Five runnable apps sit under [`samples/`](./samples) with ready-to-copy site and pool configs:
+
+| Sample | Runtime | `hostingMode` | What It Demonstrates |
 | :--- | :--- | :--- | :--- |
-| [`samples/Sample.StaticSite`](./samples/Sample.StaticSite) | Static HTML | `StaticOnly` | Zero-allocation cached static site |
-| [`samples/Sample.DotNetApi`](./samples/Sample.DotNetApi) | .NET 10 / ASP.NET Core | `KiteWorkerIpc` or `OutOfProcessProxy` | Native Named Pipe IPC or Kestrel port |
-| [`samples/Sample.NodeApi`](./samples/Sample.NodeApi) | Node.js (>= 18) | `OutOfProcessProxy` | Zero-dependency `node:http` API + SSE stream + `/healthz` |
-| [`samples/Sample.PythonApi`](./samples/Sample.PythonApi) | Python 3 (>= 3.8) | `OutOfProcessProxy` | Zero-dependency `ThreadingHTTPServer` + SSE stream + ready-to-copy [`kite.site.json`](./samples/Sample.PythonApi/kite.site.json) & [`kite.pool.json`](./samples/Sample.PythonApi/kite.pool.json) |
+| [`samples/Sample.StaticSite`](./samples/Sample.StaticSite) | Static HTML | `StaticOnly` | In-memory cached static site |
+| [`samples/Sample.DotNetApi`](./samples/Sample.DotNetApi) | .NET 10 / ASP.NET Core | `KiteWorkerIpc` or `OutOfProcessProxy` | Binary Named Pipe / UDS IPC or standalone Kestrel |
+| [`samples/Sample.NodeApi`](./samples/Sample.NodeApi) | Node.js (>= 18) | `OutOfProcessProxy` | Zero-dependency `node:http` API, SSE stream, `/healthz` |
+| [`samples/Sample.PythonApi`](./samples/Sample.PythonApi) | Python 3 (>= 3.8) | `OutOfProcessProxy` | `ThreadingHTTPServer` API, echo & SSE stream ([`kite.site.json`](./samples/Sample.PythonApi/kite.site.json), [`kite.pool.json`](./samples/Sample.PythonApi/kite.pool.json)) |
+| [`samples/Sample.KtorApi`](./samples/Sample.KtorApi) | Kotlin / Ktor 3 (JDK 21) | `OutOfProcessProxy` | Netty HTTP server, `kotlinx.serialization`, SSE & structured JSON stdout logs |
 
-### Try a Polyglot App in 30 Seconds (Node.js & Python)
-Copy the ready-made configs from the sample folders straight into `<KITE_HOME>/config/` (update `physicalPath` to your repo path):
-
-- **Node.js** (`samples/Sample.NodeApi`):
-  - Copy [`samples/Sample.NodeApi/kite.pool.json`](./samples/Sample.NodeApi/kite.pool.json) → `kite-data/config/pools/node-pool.json`
-  - Copy [`samples/Sample.NodeApi/kite.site.json`](./samples/Sample.NodeApi/kite.site.json) → `kite-data/config/sites/sample-node-api.json`
-  - Hit `http://localhost:8081/`, `/api/telemetry`, `/sse/events` (SSE streaming!), or `POST /api/echo`.
-
-- **Python** (`samples/Sample.PythonApi`):
-  - Copy [`samples/Sample.PythonApi/kite.pool.json`](./samples/Sample.PythonApi/kite.pool.json) → `kite-data/config/pools/python-pool.json`
-  - Copy [`samples/Sample.PythonApi/kite.site.json`](./samples/Sample.PythonApi/kite.site.json) → `kite-data/config/sites/sample-python-api.json`
-  - Hit `http://localhost:8082/`, `/api/info`, `/sse/stream`, or `POST /api/echo`.
-
-> **Key Info Recap — The `OutOfProcessProxy` Contract**:
-> Whenever Kite launches an external process (`node`, `python`, `uvicorn`, `go`, `dotnet`), Kite **automatically allocates a free loopback port** (or Unix socket path if `useUnixDomainSocket: true`), passes `--urls http://127.0.0.1:<port>` by default (or replaces `{port}`, `{url}`, `{socket}` in your `arguments`), **and** injects `PORT`, `ASPNETCORE_URLS`, and `KITE_UPSTREAM_URL` into the child process environment!
-> On Windows, if `python` points to the Microsoft Store stub (`WindowsApps\python.exe`), set `"executable"` to the real interpreter path (e.g. `C:\Python39\python.exe` or `.venv\Scripts\python.exe`). Always set `"PYTHONUNBUFFERED": "1"` in the pool's `environmentVariables` so logs flush immediately into Kite's Stdout buffer.
+To test the Node.js or Python sample locally, copy its `kite.pool.json` into `<KITE_HOME>/config/pools/` and `kite.site.json` into `<KITE_HOME>/config/sites/` (adjusting `physicalPath` to match your checkout):
+- **Node.js** (`http://localhost:8081`): `/`, `/api/telemetry`, `/sse/events`, `POST /api/echo`
+- **Python** (`http://localhost:8082`): `/`, `/api/info`, `/sse/stream`, `POST /api/echo`
 
 ---
 
-## 3. Level 2 — Serving Static Files
+## Core Concepts
 
-`StaticOnly` mode serves files from disk with zero-allocation routing (`VirtualPathTree`), RFC 9110 conditional requests (`ETag` / `Last-Modified` → `304 Not Modified`) & Byte-Range (`206 Partial Content` / `416`), pre-compressed sidecars (`.zst`, `.br`, `.gz`), RFC 9111 Output Caching backed by `SegmentedBufferStream` (zero LOH allocations), and HTML5 SPA fallback.
+Understanding four rules up front saves almost all configuration guesswork later:
 
-### Minimal Static Site (`config/sites/static-docs.json`)
+### 1. Where `KITE_HOME` lives
+Every CLI command and server process resolves `KITE_HOME` in this order:
+1. `--home <path>` flag
+2. `KITE_HOME` environment variable
+3. Nearest `.kite/` directory walking upward from the current working directory (created via `kite init`)
+4. `<repo-root>/kite-data` when running inside a checkout containing `Kite.slnx`
+5. OS default:
+   - **Windows**: `%LOCALAPPDATA%\Kite\kite-data` (`%ProgramData%\Kite\kite-data` when running as a Windows Service)
+   - **macOS**: `~/Library/Application Support/Kite/kite-data` (`/var/lib/kite` as root; `$(brew --prefix)/var/kite` under `brew services`)
+   - **Linux**: `$XDG_DATA_HOME/kite/kite-data` (`~/.local/share/kite/kite-data`), or `/var/lib/kite` under root / `systemd`
+
+Run `kite paths` anytime to see which directory won. Inside `KITE_HOME`, the layout is fixed:
+
+```text
+<KITE_HOME>/
+├── config/
+│   ├── server.json            # Global Kestrel limits, HTTP/3, Upstreams, TCP Streams, Redis, Server-level Features
+│   ├── pools/<poolId>.json    # Worker processes, WorkerCount, Autoscale Min/Max, Env Vars, Recycling, Sidecars
+│   ├── sites/<siteId>.json    # Bindings (ports/hosts/PFX), Apps, VirtualDirs, Site-level Features & Routes
+│   ├── certs/                 # ACME account (acme-account.json) & provisioned <domain>.pfx files
+│   └── .history/              # Timestamped snapshots captured automatically before saves/imports
+├── plugins/                   # Hot-reloadable C# IKiteEdgeMiddleware DLLs
+├── state/                     # Live *.status.json telemetry snapshots written by Kite.Server
+└── logs/                      # W3C/NDJSON access logs, FREB traces (logs/freb), and segmented Log Store (logs/store)
+```
+
+### 2. Sites vs. Application Pools
+Kite splits configuration the same way IIS does, for good reason:
+- **Sites (`config/sites/<id>.json`)** own *network and HTTP behavior*: port/host/TLS bindings, physical paths, `hostingMode`, executable commands, gateway routes, auth, WAF, and caching.
+- **Application Pools (`config/pools/<id>.json`)** own *OS processes and lifecycle*: worker count, scale-to-zero / autoscale bounds, Unix domain sockets, `.NET` GC mode, environment variables, sidecars, memory/request recycle thresholds, and crash circuit-breaking.
+
+Every site's `rootApplication` (and any `nestedApplications`) references a `poolId`. Multiple sites can share one pool, or each microservice can sit in its own isolated pool.
+
+### 3. Schema v1.0 & Atomic Hot Reload
+All config files carry `"configVersion": "1.0"`, use **camelCase** property names and **string enums** (`"Started"`, `"OutOfProcessProxy"`, `"Http01"`), and tolerate `//` comments and trailing commas on read.
+
+Writes use temp-file + atomic rename. `FileSystemConfigMonitor` watches `config/`, verifies changes by SHA-256 hash, records a rollback snapshot in `config/.history/`, and hot-reloads routing tables, TLS bindings, and worker pools in place.
+
+### 4. `features.inheritServerDefaults`
+Sites default to `"inheritServerDefaults": true`, which applies global settings from `server.json` -> `features`.
+
+> [!IMPORTANT]
+> Whenever you customize `features` on a specific site (`config/sites/<id>.json`)—such as SPA fallback, URL rewrites, custom headers, rate limits, or ACME—set `"inheritServerDefaults": false` inside that site's `"features"` object. Otherwise `server.json` defaults continue to take precedence. (Desktop Studio flips this flag automatically when you save site-scoped rules.)
+
+When debugging config changes, reach for `kite validate` and `kite route-test <url>` before guessing.
+
+---
+
+## Static Files, Caching, Compression & SPAs
+
+`StaticOnly` mode serves files straight from disk using a span-based `VirtualPathTree`, RFC 9110 `ETag` / `Last-Modified` (`304 Not Modified`), byte-range streaming (`206 Partial Content` / `416`), pre-compressed sidecars, `103 Early Hints` link headers, and an LOH-free in-memory output cache (`SegmentedBufferStream`).
+
+### Example: Static Documentation & SPA (`config/sites/static-docs.json`)
 ```json
 {
   "$schema": "../schemas/site.v1.schema.json",
@@ -248,27 +252,27 @@ Copy the ready-made configs from the sample folders straight into `<KITE_HOME>/c
 }
 ```
 
-### Static Serving Tips & Common Pitfalls
-- **Pre-compressed sidecars (`servePrecompressedSidecars: true`)**: If `app.js.zst`, `app.js.br`, or `app.js.gz` sits beside `app.js`, Kite negotiates `Accept-Encoding` (honoring `;q=0` rejection rules) and streams the pre-compressed artifact directly without burning CPU on live compression.
-- **SPA Fallback vs. API 404s**: `spaFallback` only rewrites extensionless routes *outside* `excludePrefixes` when no physical file matches. Paths like `/api/missing` or `/assets/missing.css` still return `404`.
-- **Caching & Flush Generation**: Output cache respects `Cache-Control: no-cache` / `no-store` and automatically invalidates unsafe methods (`POST`, `PUT`, `DELETE`). Bump `caching.flushGeneration` (or click **Purge Output Cache** in the Studio UI) to flush cached static responses immediately.
-- **URL Rewrite**: Add `features.urlRewrite.rules` (`Redirect301`, `Redirect302`, `Rewrite`, `CustomResponse`) with PCRE-style regexes (`^/old/(.*)$` → `/new/{R:1}`). Kite automatically lets `/.well-known/acme-challenge/` pass before rewrite rules when `enableAcmeHttp01PassThrough` is `true`.
-
-> **Key Info Recap**: Notice `"inheritServerDefaults": false` in `"features"` above! Whenever you customize static compression, SPA fallback, headers, or rewrite rules inside a specific `config/sites/<id>.json`, you must set `"inheritServerDefaults": false`; otherwise `server.json` → `features` silently wins. Run `kite route-test http://docs.local/dashboard` to verify whether SPA fallback or a rewrite matched.
+### Details worth knowing
+- **Pre-compressed sidecars (`servePrecompressedSidecars: true`)**: If `app.js.zst`, `app.js.br`, or `app.js.gz` sits next to `app.js` on disk, Kite negotiates `Accept-Encoding` (including `;q=0` exclusions) and serves the sidecar directly without spending CPU on dynamic compression.
+- **SPA fallback without masking real 404s**: `spaFallback` only rewrites extensionless paths outside `excludePrefixes` when no file matches on disk. Missing assets (`/assets/missing.css`) and API paths (`/api/missing`) still return `404`.
+- **Cache invalidation**: Output caching honors `Cache-Control: no-cache` / `no-store` and invalidates entries on unsafe HTTP methods (`POST`, `PUT`, `DELETE`). Increment `caching.flushGeneration` (or click **Purge Output Cache** in Studio) to evict a site's cache immediately.
+- **URL Rewrite**: Define `Redirect301`, `Redirect302`, `Rewrite`, or `CustomResponse` rules under `features.urlRewrite.rules` using regex capture groups (`^/old/(.*)$` -> `/new/{R:1}`). When `enableAcmeHttp01PassThrough` is enabled, `/.well-known/acme-challenge/` is answered before rewrite rules run so HTTP-01 renewals don't get redirected.
 
 ---
 
-## 4. Level 3 — Serving Dynamic Apps
+## Dynamic Apps, Worker Pools & API Gateway
 
-Kite gives you **three dynamic workload models** (`hostingMode`), mixable across the root application and `nestedApplications` (e.g., SPA at `/` + Python ML service at `/ml` + .NET API at `/api`):
+Kite supports three dynamic `hostingMode` strategies, which you can mix within a single site across `rootApplication` and `nestedApplications` (for example, a static SPA at `/`, a Python service at `/ml`, and a `.NET` API at `/api`):
 
-| `hostingMode` | Transport | Managed By Kite? | Best For |
+| `hostingMode` | Transport | Process Supervised by Kite? | Typical Use Case |
 | :--- | :--- | :--- | :--- |
-| **`OutOfProcessProxy`** | HTTP/1.1 / h2c / `AF_UNIX` socket | Yes (`executable` + `arguments`) | Python (Flask/FastAPI/Uvicorn), Node.js, Go, Rust, or standalone Kestrel binaries |
-| **`KiteWorkerIpc`** | Named Pipes + `Kite.Worker` runtime | Yes (managed .NET CLR host) | Zero-boilerplate `.NET 10` assemblies (`entryPoint`) with per-pool GC tuning |
-| **`ExternalReverseProxy`** | Pooled HTTP / HTTP/2 / gRPC / SSE | No (external cluster/service) | Existing microservices, Kubernetes/Docker containers, canary clusters, API gateway routing |
+| **`OutOfProcessProxy`** | HTTP/1.1, h2c, or `AF_UNIX` socket | Yes (`executable` + `arguments`) | Python (FastAPI/Uvicorn/Flask), Node.js, Kotlin/Ktor, Go, Rust, standalone Kestrel |
+| **`KiteWorkerIpc`** | Binary Named Pipes / UDS (`KiteIpcProtocol`) | Yes (`Kite.Worker` / `AssemblyLoadContext`) | `.NET 10` assemblies (`entryPoint`) with per-pool GC & heap-limit controls |
+| **`ExternalReverseProxy`** | Pooled HTTP/1.1, HTTP/2, gRPC, SSE | No (external backends) | Upstream clusters, containers, Kubernetes services, canary & shadow routing |
 
-### Mode A: Polyglot Managed Processes (`OutOfProcessProxy`) + Scale-to-Zero & Sidecars
+### 1. Managed Polyglot Processes (`OutOfProcessProxy`)
+
+Here is a Python FastAPI setup that scales down to zero workers when idle, scales out to 6 workers under load, recycles gracefully at 04:00 UTC, and runs a companion Node sidecar:
 
 **Pool (`config/pools/python-autoscale-pool.json`)**:
 ```json
@@ -293,7 +297,7 @@ Kite gives you **three dynamic workload models** (`hostingMode`), mixable across
     },
     "sidecars": [
       {
-        "id": "redis-or-helper",
+        "id": "telemetry-relay",
         "enabled": true,
         "executable": "node",
         "arguments": "telemetry-relay.js"
@@ -339,24 +343,23 @@ Kite gives you **three dynamic workload models** (`hostingMode`), mixable across
 }
 ```
 
-How Kite supervises external workers:
-1. **Placeholders & Env Injection**: Use `{port}`, `{url}`, or `{socket}` inside `arguments`. Kite also sets `PORT`, `ASPNETCORE_URLS`, and `KITE_UPSTREAM_URL` (plus `KITE_UNIX_SOCKET` when `useUnixDomainSocket: true`).
-2. **Scale-to-Zero (`minWorkers: 0`) & Autoscaling**: When idle, Kite spins down all workers after `scaleDownIdleSeconds` (or `idleTimeoutMinutes`). Incoming requests queue briefly while the cold-start worker boots and serves `200`, then scale out up to `maxWorkers` whenever concurrent in-flight requests cross `scaleUpConcurrencyThreshold`.
-3. **Unix Domain Sockets (`useUnixDomainSocket: true`)**: Bypasses loopback TCP stack for local Linux/Windows `uvicorn --uds {socket}` or Node/Go UDS servers.
-4. **Overlapped Recycling (`disallowOverlappingRotation: false`)**: Spawns the replacement generation first, drains in-flight requests on old workers, and swaps cleanly with zero dropped requests.
-5. **Blue/Green Physical Path Swaps**: Set `activeSlot` / `stagingPhysicalPath`, or run:
-   ```bash
-   dotnet run --project src/Kite.Cli -- deploy --site fastapi-site --path D:/releases/v2 --swap --home ./kite-data
-   ```
-6. **Live Stdout/Stderr Diagnostics**: Kite captures a rolling ring buffer (`recentOutputLines`) of worker stdout/stderr. Open **Workers → 📜 Stdout** in Desktop Studio to see Python/Node tracebacks live without attaching a terminal.
+#### How worker supervision works under the hood
+- **Port & socket injection**: Before spawning a child process, Kite allocates an ephemeral loopback port (or a Unix domain socket path when `"useUnixDomainSocket": true`). It substitutes `{port}`, `{url}`, and `{socket}` in `arguments` (defaulting to `--urls http://127.0.0.1:<port>` if omitted) and sets `PORT`, `ASPNETCORE_URLS`, and `KITE_UPSTREAM_URL` (plus `KITE_UNIX_SOCKET` for UDS) in the worker's environment.
+- **Windows Python quirk**: On Windows, bare `python` sometimes resolves to the `WindowsApps\python.exe` Microsoft Store alias, which exits immediately when spawned headless. Point `executable` at the real interpreter (`.venv\Scripts\python.exe` or `C:\Python312\python.exe`) and set `"PYTHONUNBUFFERED": "1"` so stdout/stderr flushes straight into Kite's logs.
+- **Scale-to-zero & autoscale**: With `"minWorkers": 0` and `"startMode": "OnDemand"`, Kite terminates idle workers after `scaleDownIdleSeconds`. The next incoming request wakes a worker transparently, and concurrent bursts exceeding `scaleUpConcurrencyThreshold` spawn additional workers up to `maxWorkers`.
+- **Overlapped recycling & rapid-fail protection**: When `"disallowOverlappingRotation": false`, Kite boots and health-checks replacement workers *before* draining in-flight requests from retiring workers. If a buggy deploy crashes `maxCrashes` times within `intervalMinutes`, rapid-fail protection trips (`503`) instead of fork-looping the box.
+- **Blue/Green directory swaps**: Stage a new build and flip `physicalPath` atomically with zero downtime:
+  ```bash
+  kite deploy --site fastapi-site --path D:/releases/v2 --swap --home ./kite-data
+  ```
 
-### Mode B: Managed `.NET 10` Workers (`KiteWorkerIpc`)
-Point `"hostingMode": "KiteWorkerIpc"` and `"entryPoint": "D:/apps/MyApp/bin/Release/net10.0/MyApp.dll"` (or use `Kite.Worker`) with pool settings:
-- `"gcMode"`: `"DatasServer"` (Dynamic Adaptation To Application Sizes), `"Server"`, or `"Workstation"`
-- `"recycling.maxMemoryMegabytes"`: injects `DOTNET_GCHeapHardLimit` (hex bytes) + `DOTNET_gcServer` + `DOTNET_GCDynamicAdaptationMode` directly into the worker CLR!
+### 2. Native `.NET 10` IPC Workers (`KiteWorkerIpc`)
+Set `"hostingMode": "KiteWorkerIpc"` and point `"entryPoint"` at your compiled `.dll` (for example, `"D:/apps/MyApp/bin/Release/net10.0/MyApp.dll"`). Pool settings map directly to CoreCLR runtime knobs on the worker host:
+- `"gcMode"`: `"DatasServer"` (Dynamic Adaptation To Application Sizes), `"Server"`, or `"Workstation"`.
+- `"recycling.maxMemoryMegabytes"`: Configures `DOTNET_GCHeapHardLimit` alongside `DOTNET_gcServer` and `DOTNET_GCDynamicAdaptationMode`.
 
-### Mode C: Reverse Proxy Clusters, Canary Splits & API Gateway (`ExternalReverseProxy` + `routes`)
-Define backend pools once in **`config/server.json` → `upstreams`**, then attach them to Sites or declarative Gateway Route Rules:
+### 3. Reverse Proxy Clusters, Canary Splits & API Gateway (`ExternalReverseProxy`)
+Define upstream backend pools in `config/server.json` -> `upstreams`, then route to them from sites or fine-grained gateway rules.
 
 ```json
 // Inside config/server.json
@@ -393,9 +396,10 @@ Define backend pools once in **`config/server.json` → `upstreams`**, then atta
   ]
 }
 ```
-Supported load balancing policies: `RoundRobin`, `LeastRequests`, `PowerOfTwoChoices`, `ConsistentHash` (paired with `stickyHeaderOrCookie`).
+Load-balancing policies: `RoundRobin`, `LeastRequests`, `PowerOfTwoChoices`, and `ConsistentHash` (keyed by `stickyHeaderOrCookie`).
 
-Add **Gateway Route Rules, Transforms, Shadowing, ForwardAuth & Fault Injection** inside `config/sites/<id>.json` → `features`:
+Inside a site's `"features"` (`"inheritServerDefaults": false`), you can layer `forwardAuth`, canary weights, non-blocking shadow mirroring, header/path rewrites, and chaos fault injection:
+
 ```json
 "features": {
   "inheritServerDefaults": false,
@@ -434,33 +438,28 @@ Add **Gateway Route Rules, Transforms, Shadowing, ForwardAuth & Fault Injection*
   ]
 }
 ```
-- **gRPC-Web Bridge (`enableGrpcWebBridge: true`)**: Translates `application/grpc-web` / `application/grpc-web-text` (base64) requests and encodes trailing status/message headers into native `0x80` trailer frames for HTTP/2 gRPC backends.
-- **L4 TCP & TLS SNI Passthrough (`server.json` → `tcpStreams`)**: Forwards raw TCP (`postgres`, `ssh`, TLS) or inspects TLS `ClientHello` SNI (`enableTlsSniRouting: true`) on a port like `9443` without terminating TLS on Kite!
+
+- **Streaming & SSE/gRPC**: Enable `"enableStreamingPassThrough": true` on the application when serving SSE or streaming RPCs so response chunks flush unbuffered.
+- **gRPC-Web bridge (`enableGrpcWebBridge: true`)**: Translates browser `application/grpc-web` and base64 `application/grpc-web-text` calls to HTTP/2 gRPC upstreams, packing trailing `grpc-status`/`grpc-message` headers into `0x80` trailer frames.
+- **L4 TCP & TLS SNI streams (`server.json` -> `tcpStreams`)**: Proxy raw TCP (`postgres`, `ssh`, custom TLS) or route by TLS `ClientHello` SNI (`enableTlsSniRouting: true`) without terminating TLS at Kite.
 
 ![Kite Manager Studio — Sites, Application Pools, Route Rules & Blue/Green Deployments](./docs/images/studio-sites-pools.png)
 
-> **Dry-Run Before Going Live**: Open **Configuration & Features → 🧪 Debugger** (or run `kite route-test`) to simulate host matching, WAF inspection, route rules, path transforms, and upstream selection without sending real traffic:
+> [!TIP]
+> **Test routing before sending live traffic**: Run `kite route-test http://api.local:8082/api/v1/orders` or open **Configuration & Features -> 🧪 Debugger** in Studio to trace host matching, WAF evaluation, route selection, and path transforms step by step.
 >
 > ![Kite Manager Studio — Interactive Pipeline Request Debugger](./docs/images/studio-pipeline-debugger.png)
 
-> **Key Info Recap — Trial & Error With Dynamic Apps**:
-> 1. **App keeps crashing immediately?** Open **Workers → 📜 Stdout** or verify `executable` is NOT the Windows Store `python.exe` stub and `PYTHONUNBUFFERED=1` is set.
-> 2. **App ignores Kite's port?** Check whether your framework reads `PORT`, `--urls`, or `{port}` in `arguments` (e.g., Uvicorn needs `--port {port}`; Flask/Express can read `os.environ["PORT"]` / `process.env.PORT`).
-> 3. **SSE / gRPC hangs until completion?** Enable `"enableStreamingPassThrough": true` on the application.
-> 4. **Gateway route not hitting?** Run `kite route-test http://api.local:8082/api/v1/orders` and remember `"inheritServerDefaults": false` on `features`!
-
 ---
 
-## 5. Level 4 — Configuring Certificates
+## TLS, Certificates & HTTP/3
 
-Kite terminates TLS with Kestrel using `CertificateProvider`, selecting a certificate per SNI hostname in this exact precedence order:
-1. **Explicit PKCS#12 (`.pfx`) on the binding** (`bindings[].tls.certificatePath`) — paths can be absolute or relative to `<KITE_HOME>/config/`
-2. **ACME-provisioned certificate** cached in `<KITE_HOME>/config/certs/<sanitized-host>.pfx`
-3. **Development fallback** (Windows/dotnet `localhost` dev cert if present, otherwise an ephemeral self-signed SAN certificate generated in memory for local testing)
+`CertificateProvider` selects a certificate per TLS `ClientHello` SNI hostname in this order:
+1. **Explicit PKCS#12 (`.pfx`)** configured on `bindings[].tls.certificatePath` (absolute, or relative to `<KITE_HOME>/config/`).
+2. **ACME certificate** stored at `<KITE_HOME>/config/certs/<sanitized-host>.pfx`.
+3. **Development fallback**: Local `.NET` `localhost` developer certificate if available, or an in-memory self-signed SAN certificate for local testing.
 
-### Manual HTTPS Certificate Binding + HSTS + HTTP→HTTPS Redirect + mTLS
-
-In `config/sites/<id>.json`:
+### Manual Certificate, HSTS, `308` Redirect & mTLS (`config/sites/secure-app.json`)
 ```json
 {
   "$schema": "../schemas/site.v1.schema.json",
@@ -514,9 +513,10 @@ In `config/sites/<id>.json`:
   }
 }
 ```
+Keep an `http` `:80` binding alongside `https` `:443` when `redirectHttpToHttps` is enabled (Kite defaults to `308 Permanent Redirect` so `POST` bodies and methods aren't rewritten to `GET`). Wait until HTTPS is confirmed working before turning on `hsts`, since browsers will remember `Strict-Transport-Security` for `maxAgeSeconds`.
 
-### Converting PEM (`fullchain.pem` + `privkey.pem`) to PFX
-Because Kite's `CertificateProvider` loads PKCS#12 (`.pfx`) directly via .NET's `X509CertificateLoader`, convert PEM files with OpenSSL:
+### Converting PEM files to PFX
+Kite loads PKCS#12 archives directly via `.NET` `X509CertificateLoader`. If your CA gave you `fullchain.pem` and `privkey.pem`, bundle them with OpenSSL:
 ```bash
 openssl pkcs12 -export \
   -out kite-data/config/certs/app.example.com.pfx \
@@ -525,8 +525,8 @@ openssl pkcs12 -export \
   -passout pass:change-me
 ```
 
-### Enabling HTTP/3 (QUIC) & Zero-RTT
-HTTP/3 works **only on `https` bindings** and requires `msquic` support on the OS. Enable it globally in `config/server.json`:
+### HTTP/3 (QUIC)
+HTTP/3 runs over UDP on `https` bindings when the host OS provides `msquic` (`libmsquic` on Linux, built into Windows 11 / Server 2022+):
 ```json
 "transport": {
   "enableHttp3": true,
@@ -534,32 +534,28 @@ HTTP/3 works **only on `https` bindings** and requires `msquic` support on the O
   "altSvcMaxAgeSeconds": 86400
 }
 ```
-When enabled, Kite emits `Alt-Svc: h3=":443"; ma=86400` automatically. Keep `"enableQuicZeroRtt": false` unless your endpoints strictly follow replay-safe idempotency for `GET`/`HEAD` early data.
+Kite advertises `Alt-Svc: h3=":443"; ma=86400` automatically. Leave `enableQuicZeroRtt` set to `false` unless your `GET`/`HEAD` handlers are safe against TLS 1.3 0-RTT replay.
 
-### Verify Loaded Certificates via CLI
+Inspect active certificates, issuers, thumbprints, and expiry dates from the CLI or Studio:
 ```bash
-dotnet run --project src/Kite.Cli -- certs status --home ./kite-data
+kite certs status --home ./kite-data
 ```
-Also visible live in Desktop Studio under **Configuration & Features → SSL / TLS Bindings** (`Inspect Chain` shows Subject, Issuer, NotAfter, Provisioning Mode `ManualPfx` / `AcmeAuto` / `DevelopmentSAN`, and Thumbprint) alongside the Live JSON Inspector and 17 interactive module cards covering ACME Auto-HTTPS & On-Demand TLS, Auth, Edge WAF, Upstream Clusters, HTTP/3, Redis & OTLP, and L4 Streams:
 
 ![Kite Manager Studio — Configuration Live Inspector & Edge Modules](./docs/images/studio-config-matrix.png)
 
-> **Key Info Recap — TLS Gotchas**:
-> 1. **`certificatePath` is relative to `<KITE_HOME>/config/`** (unless rooted). Put manual certs in `<KITE_HOME>/config/certs/` and reference `"certs/my.pfx"`.
-> 2. **SNI Strictness (`strictSni: true`)**: Multi-tenant HTTPS requires clients to send matching TLS SNI + HTTP `Host`. Keep `"host": "*"` for a single default fallback binding in local dev.
-> 3. **Don't enable `hsts` until HTTPS works**: Browsers cache `Strict-Transport-Security` for up to 1 year and refuse HTTP fallback afterwards.
-> 4. **Always keep an `http` binding if using `redirectHttpToHttps: true`** (uses `308 Permanent Redirect` by default so `POST` methods and paths/queries are preserved RFC-cleanly).
-
 ---
 
-## 6. Level 5 — Configuring Auto TLS
+## Automatic HTTPS (ACME v2 & On-Demand TLS)
 
-Kite includes a built-in, zero-external-package **RFC 8555 ACME v2 client** (`AcmeCertificateManager`) with ES256 JWS account management (`config/certs/acme-account.json`), `<domain>.pfx` persistence, background expiration checks, and live zero-downtime hot rotation into `CertificateProvider`.
+Kite includes a built-in RFC 8555 ACME v2 client (`AcmeCertificateManager`) with ES256 JWS account keys (`config/certs/acme-account.json`), encrypted `.pfx` storage (`config/certs/<domain>.pfx`), background renewal checks, and live certificate rotation without dropping active connections.
 
-Configure ACME inside `features.tlsPolicy.acme` (either globally in `server.json` or per-site in `config/sites/<id>.json` with `"inheritServerDefaults": false`):
+Configure ACME in `features.tlsPolicy.acme` (globally in `server.json` or per-site with `"inheritServerDefaults": false` and `"acceptTermsOfService": true`).
 
-### Challenge Option 1: HTTP-01 (`Http01`) — Simplest Public Web Server
-Requires port `80` reachable from the ACME CA (Let's Encrypt). Kite intercepts `/.well-known/acme-challenge/<token>` inside `KiteRequestPipeline` **before** auth, IP filtering, and redirects (`enableAcmeHttp01PassThrough: true`).
+> [!WARNING]
+> Start against Let's Encrypt's **staging** directory (`https://acme-staging-v02.api.letsencrypt.org/directory`) while verifying firewall/DNS setup. Switch to production (`https://acme-v02.api.letsencrypt.org/directory`) once staging issuance succeeds so you don't trip production rate limits.
+
+### 1. HTTP-01 (`Http01`)
+Needs port `80` reachable from the internet. Kite answers `/.well-known/acme-challenge/<token>` at the front of `KiteRequestPipeline` ahead of redirects, IP gates, and auth (`enableAcmeHttp01PassThrough: true`).
 
 ```json
 "tlsPolicy": {
@@ -577,14 +573,12 @@ Requires port `80` reachable from the ACME CA (Let's Encrypt). Kite intercepts `
   }
 }
 ```
-> **Always test against Let's Encrypt Staging first!** Swap `directoryUrl` to `https://acme-v02.api.letsencrypt.org/directory` only after staging issuance succeeds.
 
-### Challenge Option 2: TLS-ALPN-01 (`TlsAlpn01`) — No Port 80 Required
-Validates ownership directly inside the TLS handshake on your HTTPS port (`443`) using ALPN protocol `acme-tls/1` and ephemeral `id-pe-acmeIdentifier` certificates (`KiteServerEngine` wires `acme-tls/1` automatically).
-- Set `"challengeType": "TlsAlpn01"` inside `acme`.
+### 2. TLS-ALPN-01 (`TlsAlpn01`) — Port 443 Only
+If port `80` is blocked or used elsewhere, set `"challengeType": "TlsAlpn01"`. Kite negotiates the `acme-tls/1` ALPN protocol directly during the TLS handshake on port `443` using an ephemeral certificate carrying the `id-pe-acmeIdentifier` extension.
 
-### Challenge Option 3: DNS-01 (`Dns01`) — Wildcard Certificates (`*.example.com`)
-Required for wildcard domains or internal-only servers without public ports `80`/`443`. Kite calls your DNS automation webhook via `POST` (`create`) and `DELETE` (`cleanup`) with JSON `{ "domain", "recordName": "_acme-challenge.<domain>", "txtValue" }`:
+### 3. DNS-01 (`Dns01`) — Wildcards & Private Networks
+Required for `*.example.com` wildcards or internal hosts. Kite sends `POST` (create) and `DELETE` (cleanup) requests to your DNS webhook with `{ "domain", "recordName": "_acme-challenge.<domain>", "txtValue" }`:
 
 ```json
 "acme": {
@@ -599,8 +593,8 @@ Required for wildcard domains or internal-only servers without public ports `80`
 }
 ```
 
-### Multi-Tenant SaaS: On-Demand TLS (`onDemandTls`)
-When hosting thousands of customer custom domains (`*.saas.com` or vanity CNAMEs) where you cannot pre-list every domain statically, enable **On-Demand TLS**. Before Kite issues an ACME cert on first TLS handshake for an unknown SNI hostname, it **must** pass your gatekeeper check so attackers cannot exhaust your ACME rate limit:
+### 4. On-Demand TLS for Multi-Tenant SaaS (`onDemandTls`)
+If customers point custom domains or CNAMEs at your cluster dynamically, Kite can issue certificates on the first TLS handshake for an unseen SNI hostname—gated by suffix rules or an internal approval endpoint so random scanners cannot trigger ACME orders:
 
 ```json
 "tlsPolicy": {
@@ -619,21 +613,15 @@ When hosting thousands of customer custom domains (`*.saas.com` or vanity CNAMEs
   }
 }
 ```
-- **Policy evaluation**: If `allowedHostSuffixes` is configured, Kite permits subdomains matching those suffixes; otherwise (or for arbitrary vanity domains), Kite performs `GET <askEndpointUrl>?domain=<sni-host>` and only provisions a certificate if your backend returns HTTP `2xx`. Decisions are cached for `cacheTtlSeconds`.
-
-> **Key Info Recap — Auto TLS Troubleshooting**:
-> 1. **Set `"acceptTermsOfService": true`**, otherwise ACME account registration will refuse to proceed.
-> 2. **Check `<KITE_HOME>/config/certs/`**: ACME stores `acme-account.json` and `<domain>.pfx` there (encrypted with password `"kite-acme"`).
-> 3. **On-Demand TLS safety**: Never enable `onDemandTls` in production without either `allowedHostSuffixes` or `askEndpointUrl` guarding what hosts can trigger issuance.
-> 4. **Verify after save**: Run `kite validate` and `kite certs status`—no process restart needed; certs hot-swap into `CertificateProvider`.
+If a hostname doesn't match `allowedHostSuffixes`, Kite calls `GET <askEndpointUrl>?domain=<sni-host>` and only provisions a certificate when your service responds `2xx` (caching the verdict for `cacheTtlSeconds`). Never enable `onDemandTls` in production without at least one of those two guards set.
 
 ---
 
-## 7. Level 6 — Configuring Distributed State & Production Operations
+## Production Operations
 
-When scaling horizontally across multiple Kite nodes behind a L4 load balancer, in-memory sliding windows are isolated per node. Enable **`distributedState`** in `config/server.json` to share edge state across nodes using Kite's **native, dependency-free RESP2 Redis client** (`RedisRespClient`).
+### Distributed Rate Limiting over Redis
+A single Kite node enforces sliding-window rate limits in memory. Behind an L4 load balancer, enable `distributedState` in `config/server.json` to share counters across nodes via Kite's built-in dependency-free RESP2 client (`RedisRespClient`):
 
-### Configuring Redis Distributed State (`config/server.json`)
 ```json
 {
   "serverName": "Kite-Edge-01",
@@ -647,12 +635,10 @@ When scaling horizontally across multiple Kite nodes behind a L4 load balancer, 
   }
 }
 ```
-- **What uses it**: `EdgeRateLimiterModule` uses atomic `INCR` + `EXPIRE` epoch counters keyed by `rl:{siteId}:{partitionKey}:{epochBucket}` under your `keyPrefix`, ensuring consistent `429 Too Many Requests` (`Retry-After`) enforcement across all Kite nodes.
-- **Graceful Degradation**: If Redis experiences transient connectivity loss or times out (`connectTimeoutMilliseconds`), `KiteServerEngine` logs/handles the failure cleanly and falls back to local node rate-limiting without taking your HTTP traffic offline.
-- **UI Configuration**: Available in Desktop Studio under **Server Settings → HTTP/3 Transport & Telemetry (`#modal-transport-obs`)**.
+`EdgeRateLimiterModule` increments `rl:{siteId}:{partitionKey}:{epochBucket}` atomically (`INCR` + `EXPIRE`). If Redis times out or drops off the network, Kite degrades gracefully to local per-node rate limiting rather than failing live traffic.
 
-### Edge WAF, Request Filtering & Rate Limiting (`server.json` or Site `features`)
-Combine Redis-backed rate limits with zero-allocation SIMD WAF scanning (`SearchValues`) and bounded JSON depth/body inspection:
+### Edge WAF & Request Filtering
+Pair rate limiting with `SearchValues`-accelerated SIMD WAF checks and JSON payload depth guards (`server.json` or site `features`):
 ```json
 "rateLimiting": {
   "enabled": true,
@@ -674,8 +660,8 @@ Combine Redis-backed rate limits with zero-allocation SIMD WAF scanning (`Search
 }
 ```
 
-### Observability: Prometheus, Health Probes, Structured Logs & OTLP Export
-Built directly into `config/server.json` → `observability`:
+### Observability, OTLP Tracing & the Built-In Log Store
+Configure metrics, probes, OpenTelemetry export, and the binary Log Store under `config/server.json` -> `observability`:
 ```json
 "observability": {
   "enableOpenTelemetryTracing": true,
@@ -711,31 +697,28 @@ Built directly into `config/server.json` → `observability`:
   "accessLogFormat": "Both"
 }
 ```
-- Access logs write lock-free via pooled spans as W3C `.log`, structured `.ndjson` (`TraceId` + timings), or `Both` into `<KITE_HOME>/logs/sites/<siteId>/`, and stream alongside Failed Request Traces (FREB) and worker diagnostics (`Recycle`, `Dump`, `Threads`, `Stdout`, `Kill`) in **Worker Processes & Tracing**.
-- **Built-In Segmented Log Store Service (`logs/store/` & `/?scope=logs`)**: Every running `Kite.Server` (or standalone `kite logstore`) hosts an indexed, ZLib-compressed segmented binary log store (`*.klog` + 136-byte sparse `*.kidx` block directory with 128-bit entity & 512-bit trigram Bloom filters). It automatically captures hosted app `stdout`/`stderr` (including Pino/Serilog/JSON-line severity & `traceId` extraction) and exposes loopback HTTP + Unix domain socket endpoints (`POST /v1/ingest` NDJSON, `POST /v1/logs` OTLP/HTTP JSON, `GET /v1/query`, `GET /v1/tail` SSE, `GET /v1/stats`), automatically injecting `KITE_LOG_URL`, `KITE_LOG_INGEST_URL`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `KITE_LOG_APP`, `KITE_LOG_POOL`, and `KITE_LOG_WORKER` into spawned workers.
+- **Access logs & FREB**: W3C `.log` and structured `.ndjson` access logs write via pooled spans into `<KITE_HOME>/logs/sites/<siteId>/`. Failed Request Tracing (`logs/freb`) captures per-stage timings and stack traces on configurable status codes (e.g., `403, 500-599`) or slow-request thresholds.
+- **Segmented Log Store (`logs/store/`)**: Each `Kite.Server` (or standalone `kite logstore`) runs a ZLib-compressed segmented log engine (`*.klog` data + 136-byte sparse `*.kidx` block headers carrying 128-bit entity and 512-bit trigram Bloom filters). Hosted workers automatically receive `KITE_LOG_URL`, `KITE_LOG_INGEST_URL`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `KITE_LOG_APP`, `KITE_LOG_POOL`, and `KITE_LOG_WORKER`. Apps can simply write JSON or plain text to `stdout`/`stderr` (Pino, Serilog, Kotlin, Python, Go) or push batches to `POST /v1/ingest` (NDJSON) and `POST /v1/logs` (OTLP/HTTP JSON). Because segments live on disk with inline indexes, `kite logs` and Studio's **Log Store Service** view work even when the server daemon is stopped.
 
 ![Kite Manager Studio — Active Worker Processes, W3C Access Logs & FREB Tracing](./docs/images/studio-workers-tracing.png)
 
-### Migrating From Nginx, Caddy, or IIS + C# Edge Plugins
-- **Import legacy configurations** (dry-run first, then `--apply`):
+### Config Importers & Hot-Reloadable C# Edge Plugins
+- **Migrate from Nginx, Caddy, or IIS** (omit `--apply` first to preview the generated JSON):
   ```bash
-  dotnet run --project src/Kite.Cli -- import --format nginx --file /etc/nginx/nginx.conf --home ./kite-data
-  dotnet run --project src/Kite.Cli -- import --format caddy --file ./Caddyfile --apply --home ./kite-data
-  dotnet run --project src/Kite.Cli -- import --format iis   --file ./applicationHost.config --apply --home ./kite-data
+  kite import --format nginx --file /etc/nginx/nginx.conf --home ./kite-data
+  kite import --format caddy --file ./Caddyfile --apply --home ./kite-data
+  kite import --format iis   --file ./applicationHost.config --apply --home ./kite-data
   ```
-- **Hot-reloadable C# Edge Middleware (`plugins/*.dll`)**: Implement `IKiteEdgeMiddleware` (`Kite.Core`), drop the assembly into `<KITE_HOME>/plugins/`, and register it under `server.json` → `edgePlugins`. `EdgePluginHost` loads plugins inside collectible `AssemblyLoadContext` instances so plugin updates reload cleanly.
+- **In-process C# Edge Middleware (`plugins/*.dll`)**: Implement `IKiteEdgeMiddleware` (from `Kite.Core`), drop the compiled DLL into `<KITE_HOME>/plugins/`, and list it under `server.json` -> `edgePlugins`. `EdgePluginHost` loads assemblies from byte buffers inside collectible `AssemblyLoadContext` instances—so DLLs on disk are never file-locked on Windows and hot-reload cleanly when overwritten.
 
-### Multi-Instance Local Edge Mesh & Fleet Control Plane (`.kite/` + `kite ps`)
-Kite lets you run multiple isolated server instances on the same dev machine without port conflicts or manual `server.json` port edits:
-1. **Per-Repo `.kite/` Workspaces & Exclusive Locks**: Run `kite init --host api-b.localhost` in any project folder to scaffold a `.kite/` workspace locked to `"configVersion": "1.0"`. Each running server holds `<KITE_HOME>/state/server.lock` so two processes never corrupt shared state, logs, or workers.
-2. **Self-Forming Edge Mesh (`mesh.mode: "Auto"`)**:
-   - The first instance on front-door ports (`[80, 443, 8080, 8443]` by default — binding `80`/`443` first and automatically falling back to `8080`/`8443` if `80`/`443` is busy or blocked by OS privileges) acquires `edge-leader.lock` (`MeshLeader`).
-   - Subsequent instances automatically detect the active leader, join as `MeshPeer` on an ephemeral `127.0.0.1:<port>`, and register their `*.localhost` hostnames (or auto-derived `<folder-slug>.localhost` if wildcard-only) in the machine-wide registry (`%LOCALAPPDATA%\Kite\instances\`, overridable via `KITE_REGISTRY_DIR`).
-   - Requests arriving at the leader for a peer hostname route seamlessly to that peer over loopback (with `Host` preserved and `X-Kite-Mesh-Hop` loop protection). If the leader shuts down, a surviving peer acquires `edge-leader.lock` and promotes itself to claim the front-door ports automatically.
-3. **Fleet Inspection**: Run `kite ps` (or `kite instances`) in the CLI, or use the top-bar **Fleet Instance Switcher** in Desktop Studio to switch across every live instance on the machine from a single window (`Kite.Desktop.WinForms` also scopes `WebView2UserData` per instance so multiple Studio windows coexist cleanly).
+### Multi-Instance Local Edge Mesh (`.kite/` & `kite ps`)
+If you work across several repositories locally, you don't have to juggle port numbers by hand:
+1. Run `kite init --host billing.localhost` inside a repo to create a local `.kite/` workspace (guarded by `<KITE_HOME>/state/server.lock`).
+2. With `"mesh": { "mode": "Auto" }` (the default), the first Kite instance claims the front-door ports (`[80, 443, 8080, 8443]`) and `edge-leader.lock` (`MeshLeader`).
+3. Additional `kite run` instances start on ephemeral loopback ports as `MeshPeer`s and register their `*.localhost` hostnames in `%LOCALAPPDATA%\Kite\instances\` (or `KITE_REGISTRY_DIR`). The leader proxies matching `Host` headers to the right peer (with `X-Kite-Mesh-Hop` loop detection), and if the leader exits, a surviving peer promotes itself automatically.
+4. Inspect all running instances via `kite ps` or switch between them from the top-bar dropdown in Desktop Studio.
 
 ```json
-// Optional mesh tuning inside config/server.json (configVersion: "1.0")
 "mesh": {
   "mode": "Auto",
   "frontDoorPorts": [80, 443, 8080, 8443],
@@ -745,118 +728,115 @@ Kite lets you run multiple isolated server instances on the same dev machine wit
 
 ---
 
-## 8. CLI & Troubleshooting Cheat Sheet
+## CLI Reference & Troubleshooting
 
-### Full `kite` CLI Command Reference
-| Command | Purpose |
+### `kite` Commands
+| Command | Description |
 | :--- | :--- |
-| `kite --version` / `version` | Print installed `kite` CLI version and target RID |
-| `kite paths` / `info [--home <path>]` | Inspect resolved `KITE_HOME`, `KITE_REGISTRY_DIR`, binary paths & port binding hints |
-| `kite init [--home <path>] [--host <name.localhost>]` | Scaffold a repo-local `.kite/` workspace locked to `configVersion: "1.0"` |
+| `kite --version` / `version` | Print CLI version and target RID |
+| `kite paths` / `info [--home <path>]` | Show resolved `KITE_HOME`, `KITE_REGISTRY_DIR`, and binary locations |
+| `kite init [--home <path>] [--host <name.localhost>]` | Scaffold a `.kite/` workspace in the current project |
 | `kite ps` / `kite instances` | List live Kite instances on the machine (`MeshLeader`, `MeshPeer`, `Standalone`) |
-| `kite run [--home <path>] [--mesh <auto\|leader\|peer\|off>] [--admin-port <port>] [--admin-token <token>]` | Run `Kite.Server` in the foreground (optionally overriding mesh mode or enabling `HeadlessAdminHost`) |
-| `kite start [--home <path>]` | Start `Kite.Server` as a background daemon for the resolved `KITE_HOME` |
-| `kite stop [--home <path>]` | Stop the background `Kite.Server` daemon for the resolved `KITE_HOME` |
-| `kite status [--home <path>]` | Show daemon status, PID, active bindings, and request counters |
-| `kite validate [--home <path>]` | Validate `server.json`, `pools/*.json`, and `sites/*.json` schemas & references |
-| `kite reload [--home <path>]` | Force config check & print snapshot summary |
-| `kite route-test <url> [--home <path>]` | Simulate host/SNI, virtual path, gateway route rule & rewrite matching without HTTP traffic |
-| `kite certs status [--home <path>]` | Inspect all binding certs, ACME provisioning status, thumbprints & expiry |
-| `kite logs [--app <id>] [--pool <id>] [--worker <id>] [--level <lvl>] [--q <query>] [--trace <id>] [--since <15m\|1h>] [--lines <n>] [--tail] [--json] [--stats] [--home <path>]` | Query, filter, inspect stats, or SSE live-tail the indexed Log Store (works both live & offline) |
-| `kite logstore [--port <n>] [--host <ip>] [--unix-socket <path>] [--token <secret>] [--home <path>]` | Run Kite Log Store as a standalone daemon with HTTP/Unix-socket ingestion & query APIs |
-| `kite schema <server\|pool\|site\|all> [--out <dir>]` | Export JSON Schema files for editor validation |
-| `kite history [--home <path>]` | List automatic config snapshots in `config/.history/` |
-| `kite rollback <snapshotId> [--home <path>]` | Restore a previous configuration snapshot atomically |
-| `kite deploy --site <id> [--path <dir>] [--swap] [--home <path>]` | Stage and zero-downtime swap Blue/Green physical paths |
-| `kite import --format <nginx\|caddy\|iis> --file <path> [--apply] [--home <path>]` | Import existing Nginx, Caddy, or IIS configs into `KITE_HOME` |
+| `kite run [--home <path>] [--mesh <auto\|leader\|peer\|off>] [--admin-port <port>] [--admin-basic <user:pass>] [--admin-token <token>]` | Run `Kite.Server` in the foreground (with optional Headless Web Studio) |
+| `kite admin [--port <n>] [--host <ip>] [--unix-socket <path>] [--basic <user:pass>] [--token <secret>] [--home <path>]` | Run the Headless Web Studio standalone against a `KITE_HOME` |
+| `kite start [--home <path>]` | Launch `Kite.Server` as a background daemon |
+| `kite stop [--home <path>]` | Stop the background `Kite.Server` daemon |
+| `kite status [--home <path>]` | Print daemon health, PID, active bindings, and request totals |
+| `kite validate [--home <path>]` | Validate `server.json`, `pools/*.json`, and `sites/*.json` schemas and cross-references |
+| `kite reload [--home <path>]` | Trigger a config check and print the active snapshot summary |
+| `kite route-test <url> [--home <path>]` | Dry-run host/SNI, virtual path, gateway route, and rewrite resolution |
+| `kite certs status [--home <path>]` | List bound certificates, ACME status, thumbprints, and expiration dates |
+| `kite logs [--app <id>] [--pool <id>] [--worker <id>] [--level <lvl>] [--q <query>] [--trace <id>] [--since <15m\|1h>] [--lines <n>] [--tail] [--json] [--stats] [--home <path>]` | Query, filter, or live-tail the Log Store (works online or offline against disk segments) |
+| `kite logstore [--port <n>] [--host <ip>] [--unix-socket <path>] [--token <secret>] [--home <path>]` | Run the Log Store as a standalone ingestion and query server |
+| `kite schema <server\|pool\|site\|all> [--out <dir>]` | Export v1 JSON Schemas for editor autocomplete |
+| `kite history [--home <path>]` | List automatic config backups in `config/.history/` |
+| `kite rollback <snapshotId> [--home <path>]` | Atomically restore a previous config snapshot |
+| `kite deploy --site <id> [--path <dir>] [--swap] [--home <path>]` | Stage and swap Blue/Green deployment directories |
+| `kite import --format <nginx\|caddy\|iis> --file <path> [--apply] [--home <path>]` | Convert Nginx, Caddy, or IIS configs into `KITE_HOME` |
 
-### When Something Goes Wrong (60-Second Triage)
-1. **Did Kite read the folder you edited?** Verify `--home` / `$KITE_HOME` vs. `<repo>/kite-data`! Check Desktop Studio footer (`KITE_HOME: ...`).
-2. **Did your JSON silently fail or inherit server defaults?** Run `kite validate`, and check `"inheritServerDefaults": false` inside any site whose `"features"` you customized.
-3. **Did traffic hit the wrong site or route?** Run `kite route-test <full-url>` or open Desktop Studio **🧪 Debugger** to see the exact pipeline trace stage-by-stage.
-4. **Did a Python/Node worker exit or fail to bind?** Check **Workers → 📜 Stdout**, verify `PYTHONUNBUFFERED=1`, ensure `executable` isn't a Microsoft Store alias, and make sure your app honors `PORT` / `{port}` / `--urls`.
-5. **Broke a config while experimenting?** Run `kite history` and `kite rollback <snapshotId>` (or use **🕒 History → ↺ Restore** in Desktop Studio).
+### Quick Triage Checklist
+1. **Edited a JSON file and nothing happened?** Run `kite paths` (or check the `KITE_HOME:` path in Studio's footer) to make sure you edited the directory the server is actually watching.
+2. **Site-level feature rules ignored?** Run `kite validate` and verify `"inheritServerDefaults": false` is set inside that site's `"features"` block.
+3. **Request hit the wrong site or backend?** Run `kite route-test <full-url>` or open Studio's **🧪 Debugger**.
+4. **Worker exits right away or times out?** Check `kite logs --app <siteId>` or **Workers -> 📜 Stdout**. For Python/Node on Windows, make sure `executable` isn't the `WindowsApps` stub, set `PYTHONUNBUFFERED=1`, and confirm your app binds `PORT` / `{port}`.
+5. **Bad config edit?** Run `kite history` followed by `kite rollback <snapshotId>`.
 
 ---
 
-## 9. Performance & TechEmpower Benchmark Results
+## Performance & TechEmpower Benchmarks
 
-Kite ships a multi-profile [TechEmpower FrameworkBenchmarks (TFB)](./benchmarks/techempower) integration ([`kite.dockerfile`](./benchmarks/techempower/kite.dockerfile), [`kite-ipc.dockerfile`](./benchmarks/techempower/kite-ipc.dockerfile), [`kite-proxy.dockerfile`](./benchmarks/techempower/kite-proxy.dockerfile), [`benchmark_config.json`](./benchmarks/techempower/benchmark_config.json), [`TechEmpowerEdgeMiddleware`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerEdgeMiddleware.cs), and [`Kite.TechEmpower.App`](./benchmarks/techempower/Kite.TechEmpower.App/Program.cs)) exercised directly through the official `TechEmpower/FrameworkBenchmarks` (`./tfb`) Docker, PostgreSQL 18, and `wrk` harness.
+Kite includes a [TechEmpower FrameworkBenchmarks (TFB)](./benchmarks/techempower) harness ([`kite.dockerfile`](./benchmarks/techempower/kite.dockerfile), [`kite-ipc.dockerfile`](./benchmarks/techempower/kite-ipc.dockerfile), [`kite-proxy.dockerfile`](./benchmarks/techempower/kite-proxy.dockerfile), [`benchmark_config.json`](./benchmarks/techempower/benchmark_config.json), [`TechEmpowerEdgeMiddleware`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerEdgeMiddleware.cs), and [`Kite.TechEmpower.App`](./benchmarks/techempower/Kite.TechEmpower.App/Program.cs)) tested with the upstream `./tfb` Docker, PostgreSQL 18, and `wrk` runner.
 
-### 1. Apples-to-Apples Pipeline Overhead (`plaintext` & `json`)
+### 1. Pipeline Overhead (`plaintext` & `json`)
 
-All frameworks measured sequentially inside the same single-host WSL2 Docker environment (`12` `wrk` threads, 15s per concurrency tier, HTTP/1.1 keep-alive; `plaintext` uses pipeline depth `16`):
+Measured sequentially on the same single-host WSL2 Docker setup (`12` `wrk` threads, 15s per concurrency step, HTTP/1.1 keep-alive; `plaintext` uses HTTP pipelining depth `16`):
 
 | Framework / Mode | Plaintext Peak (`req/s`) | Plaintext Tier | JSON Peak (`req/s`) | JSON Tier | Notes |
 | :--- | ---: | :--- | ---: | :--- | :--- |
-| **`aspnetcore`** [Platform] | 2,480,704.25 | `c=4096` | 231,117.47 | `c=256` | Stripped raw `IHttpConnection` socket baseline (no HTTP pipeline; baseline reference run) |
-| **`aspnetcore-minimal`** | 1,372,088.53 | `c=1024` | 199,275.67 | `c=512` | Raw Kestrel + Minimal APIs (no host routing, module chain, or telemetry) |
-| **`kite`** [Edge Plugin, Optimized] | **1,093,996.00** | `c=4096` | **187,939.60** | `c=512` | `[ThreadStatic]` telemetry, lock-free `EdgePluginHost`, single-lookup routing, known-header fast-paths (`1,238,830` req/s in 5s burst) |
-| `nginx` [Static] | 367,905.80 | `c=256` | — | — | Native C Nginx (`default` TFB profile; Kite is **2.97x** faster on plaintext here) |
-| **`kite-ipc`** (`KiteWorkerIpc`) | **90,452.69** | `c=256` | **71,978.53** | `c=512` | `Kite.Server` over buffered persistent `NamedPipe`/UDS `KiteIpcProtocol` into isolated `AssemblyLoadContext` |
-| **`kite-proxy`** (`OutOfProcessProxy`) | **86,622.67** | `c=1024` | **59,574.25** | `c=512` | `Kite.Server` reverse-proxying HTTP/1.1 over Unix domain sockets to child `Kite.TechEmpower.App` (`KiteWorkerIpc` is **+4.4%** plaintext / **+20.8%** JSON faster) |
+| **`aspnetcore`** [Platform] | 2,480,704.25 | `c=4096` | 231,117.47 | `c=256` | Raw Kestrel `IHttpConnection` socket baseline (no `HttpContext` or middleware; reference run) |
+| **`aspnetcore-minimal`** | 1,372,088.53 | `c=1024` | 199,275.67 | `c=512` | Bare Kestrel + Minimal APIs (no multi-tenant routing, modules, or telemetry) |
+| **`kite`** [Edge Plugin] | **1,093,996.00** | `c=4096` | **187,939.60** | `c=512` | Full `HostRouteTable`, header/security modules, `[ThreadStatic]` telemetry & `EdgePluginHost` (`1,238,830` req/s in 5s burst) |
+| `nginx` [Static] | 367,905.80 | `c=256` | — | — | Stock TFB `nginx` profile (**2.97x** slower than `kite` on plaintext in this environment) |
+| **`kite-ipc`** (`KiteWorkerIpc`) | **90,452.69** | `c=256` | **71,978.53** | `c=512` | `Kite.Server` over persistent `NamedPipe`/UDS `KiteIpcProtocol` into an isolated `AssemblyLoadContext` |
+| **`kite-proxy`** (`OutOfProcessProxy`) | **86,622.67** | `c=1024` | **59,574.25** | `c=512` | `Kite.Server` reverse-proxying HTTP/1.1 over Unix domain sockets to child `Kite.TechEmpower.App` (`kite-ipc` is **+4.4%** plaintext / **+20.8%** JSON faster) |
 
 > [!TIP]
-> **Pipeline Overhead Breakdown**: Compared against bare `aspnetcore-minimal`, Kite's full reverse-proxy front door (`HostRouteTable` lookup, RFC 9112 `Host` validation, `PipelineActiveModules` security/CORS/header checks, `Server`/`X-Content-Type-Options` emission, thread-local telemetry, and `EdgePluginHost` dispatch) achieves **94.3%** of bare Kestrel Minimal API throughput on real per-request JSON serialization (**187,940** vs **199,276 req/s**) and **79.7%** on `16x`-pipelined synthetic plaintext (**1,093,996** vs **1,372,089 req/s**), while in-process Edge Plugins deliver **12.1x–12.6x** the plaintext throughput of out-of-process worker hops.
+> Against bare `aspnetcore-minimal`, running Kite's full front-door pipeline (`HostRouteTable`, RFC 9112 `Host` validation, security/compliance headers, thread-local telemetry, and `EdgePluginHost` dispatch) retains **94.3%** of Minimal API throughput on JSON serialization (**187,940** vs **199,276 req/s**) and **79.7%** on `16x`-pipelined plaintext (**1,093,996** vs **1,372,089 req/s**). Staying in-process via an Edge Plugin is **12.1x–12.6x** faster on plaintext than crossing an IPC or proxy hop.
 
-### 2. Why Kite Is Slower Than `aspnetcore` & `aspnetcore-minimal`
+### 2. Where the Throughput Goes (Comparing Against `aspnetcore`)
 
-The throughput gaps across the table split into **three distinct architectural tiers**:
+The gaps in the table come down to three distinct architectural boundaries:
 
-1. **`aspnetcore` Platform (~2.48M) vs. Both `aspnetcore-minimal` (1.37M) and `kite` (1.09M)**
-   * TechEmpower's `aspnetcore` Platform entry isn't a typical ASP.NET Core app — it bypasses `WebApplication`, `HttpContext`, `IHeaderDictionary`, `RequestDelegate`, and middleware entirely, implementing Kestrel's low-level transport connection handler and writing pre-formatted wire bytes directly to the socket `PipeWriter`.
-   * On `16x`-pipelined 13-byte `/plaintext`, almost 100% of CPU time goes into HTTP framing/dispatch rather than app logic. Once real serialization work is introduced on `/json`, `kite` reaches **81.3%** of raw Platform throughput (**187,940** vs **231,117 req/s**) and **94.3%** of `aspnetcore-minimal`.
+1. **`aspnetcore` Platform (~2.48M) vs. `aspnetcore-minimal` (1.37M) and `kite` (1.09M)**
+   TechEmpower's `aspnetcore` Platform entry isn't a normal ASP.NET Core app—it implements Kestrel's low-level transport connection callback directly and writes pre-formatted HTTP wire bytes to the socket `PipeWriter`, skipping `WebApplication`, `HttpContext`, `IHeaderDictionary`, and `RequestDelegate` altogether. On `16x`-pipelined 13-byte `/plaintext`, almost 100% of CPU time is HTTP framing. As soon as per-request serialization work enters on `/json`, `kite` reaches **81.3%** of raw Platform (**187,940** vs **231,117 req/s**) and **94.3%** of `aspnetcore-minimal`.
 
 2. **`kite` (1.09M Plaintext) vs. `aspnetcore-minimal` (1.37M Plaintext)**
-   Even though [`TechEmpowerEdgeMiddleware`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerEdgeMiddleware.cs) writes synchronously to `context.Response.BodyWriter` and short-circuits with `ValueTask.FromResult(false)`, `Kite.Server` executes its multi-tenant front-door hot path around every request before reaching the plugin:
-   * **Pre-pipeline WebSocket upgrade branch** ([`KiteServerEngine.cs`](./src/Kite.Server/Hosting/KiteServerEngine.cs)): Every request enters `app.Run(ctx => ctx.Request.Headers.Upgrade.Count > 0 ? wsPipelineDelegate(ctx) : _pipeline.ExecuteAsync(ctx))`, performing an `Upgrade` header lookup and delegate hop first.
-   * **Per-request telemetry & latency sampling** ([`KiteRequestPipeline.cs`](./src/Kite.Server/Pipeline/KiteRequestPipeline.cs)): Reads `[ThreadStatic]` `ThreadTelemetrySlot`, executes `Volatile.Write` increments on `Entered`, `siteSlot.Requests`, `Status2xx` (global + site), and `Completed`, checks `ContentLength`, extracts `Path.Value`, and samples `Stopwatch.GetTimestamp()` on 1 in 64 requests (`(entered & 63) == 1`).
-   * **Multi-tenant RFC 9112 `Host` validation & routing** ([`HostRouteTable.cs`](./src/Kite.Core/Routing/HostRouteTable.cs)): Reads `request.Headers.Host`, validates single-host presence (`ValidateHostHeader`), and runs `TryMatchSite` over `FrozenDictionary<int, PortRouteGroup>` (trying named-host match before wildcard `*` fallback).
-   * **Security/compliance response headers on every reply** ([`CustomHeadersAndCorsModule.cs`](./src/Kite.Server/HttpModules/CustomHeadersAndCorsModule.cs)): With `stripServerHeader: false` in [`server.json`](./benchmarks/techempower/kite-data/config/server.json) and `inheritServerDefaults: true` in [`default-site.json`](./benchmarks/techempower/kite-data/config/sites/default-site.json), Kite writes both `Server: Kite/2.0` and `X-Content-Type-Options: nosniff` to `context.Response.Headers` on every response (extra dictionary writes and serialized wire bytes omitted by `aspnetcore-minimal`).
-   * **Plugin dispatch & socket scheduling defaults** ([`EdgePluginHost.cs`](./src/Kite.Server/Plugins/EdgePluginHost.cs), [`ConfigModels.cs`](./src/Kite.Core/Models/ConfigModels.cs)): Invokes `IKiteEdgeMiddleware` inside a collectible `AssemblyLoadContext` and runs `FinalizeRequest`; additionally, `TransportConfig.EnableInlineSocketScheduling` defaults to `false` (not overridden in `server.json`), so Kestrel `SocketsTransportOptions.UnsafePreferInlineScheduling` remains disabled and socket continuations schedule via the ThreadPool instead of running inline on I/O threads.
+   [`TechEmpowerEdgeMiddleware`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerEdgeMiddleware.cs) writes synchronously to `context.Response.BodyWriter` and returns `ValueTask.FromResult(false)`, just like a Minimal API endpoint. The ~20% difference on pipelined plaintext is the cost of Kite's multi-tenant server work around each request:
+   - **Pre-pipeline WebSocket check** ([`KiteServerEngine.cs`](./src/Kite.Server/Hosting/KiteServerEngine.cs)): Every request passes through `app.Run(ctx => ctx.Request.Headers.Upgrade.Count > 0 ? wsPipelineDelegate(ctx) : _pipeline.ExecuteAsync(ctx))`, adding an `Upgrade` header lookup and delegate hop.
+   - **Telemetry counters & latency sampling** ([`KiteRequestPipeline.cs`](./src/Kite.Server/Pipeline/KiteRequestPipeline.cs)): Fetches the `[ThreadStatic]` `ThreadTelemetrySlot`, runs `Volatile.Write` updates on `Entered`, `siteSlot.Requests`, `Status2xx` (global + site), and `Completed`, inspects `ContentLength` and `Path.Value`, and samples `Stopwatch.GetTimestamp()` once every 64 requests (`(entered & 63) == 1`).
+   - **RFC 9112 `Host` validation & virtual-host routing** ([`HostRouteTable.cs`](./src/Kite.Core/Routing/HostRouteTable.cs)): Validates single `Host` header presence (`ValidateHostHeader`) and queries `FrozenDictionary<int, PortRouteGroup>` (`TryMatchSite`, checking named hosts before falling back to wildcard `*`).
+   - **Default security headers on every response** ([`CustomHeadersAndCorsModule.cs`](./src/Kite.Server/HttpModules/CustomHeadersAndCorsModule.cs)): With `stripServerHeader: false` in [`server.json`](./benchmarks/techempower/kite-data/config/server.json) and `inheritServerDefaults: true` in [`default-site.json`](./benchmarks/techempower/kite-data/config/sites/default-site.json), Kite writes `Server: Kite/2.0` and `X-Content-Type-Options: nosniff` onto every response—two extra header mutations and extra wire bytes that `aspnetcore-minimal` omits.
+   - **Collectible `AssemblyLoadContext` dispatch & socket scheduling** ([`EdgePluginHost.cs`](./src/Kite.Server/Plugins/EdgePluginHost.cs), [`ConfigModels.cs`](./src/Kite.Core/Models/ConfigModels.cs)): Dispatches through `IKiteEdgeMiddleware` and `FinalizeRequest`. In addition, `TransportConfig.EnableInlineSocketScheduling` defaults to `false` (and is left at default in `server.json`), so Kestrel's `UnsafePreferInlineScheduling` stays off and socket continuations bounce through the `.NET` ThreadPool instead of running inline on I/O threads.
 
 3. **`kite-ipc` (90.5k) & `kite-proxy` (86.6k) vs. In-Process `kite` (1.09M)**
-   Unlike the Edge Plugin, neither worker mode short-circuits before `ExecutePostPluginsAsync`. Both enter the full async `ExecutePostPluginsCoreAsync` pipeline (async `Task` state machine, `RouteContextPool` rent/return, auth/caching/compression checks) and cross an asynchronous IPC/process boundary that breaks synchronous 16x HTTP/1.1 pipeline batching on Kestrel's socket buffer:
-   * **`kite-ipc`** ([`ApplicationPoolSupervisor.cs`](./src/Kite.Server/Pools/ApplicationPoolSupervisor.cs)): Awaits `RentPipeConnectionAsync`, allocates/copies every request header into `List<KeyValuePair<string, string>>` + formats a `Forwarded` header, flushes binary frames over a `NamedPipeClientStream`/UDS, awaits the isolated `AssemblyLoadContext` worker (`Kite.TechEmpower.App`), and copies response headers/body frames back.
-   * **`kite-proxy`** ([`HttpProxyForwarder.cs`](./src/Kite.Server/Pools/HttpProxyForwarder.cs)): Pays two complete HTTP/1.1 stacks and a Unix domain socket / process hop per request — front-end Kestrel parse → allocate `HttpRequestMessage` + copy headers + format `Forwarded`/`X-Forwarded-*` → `SocketsHttpHandler` over UDS → child `Kite.TechEmpower.App` Kestrel parse/serialize → copy response headers & body stream (`CopyToAsync`) back through front-end Kestrel.
+   Neither worker mode short-circuits at the plugin stage; both run the async `ExecutePostPluginsCoreAsync` pipeline (`Task` state machine, `RouteContextPool` rent/return, auth/cache/compression checks) and cross an async I/O boundary, which prevents Kestrel from answering 16 pipelined HTTP/1.1 requests synchronously in a tight loop:
+   - **`kite-ipc`** ([`ApplicationPoolSupervisor.cs`](./src/Kite.Server/Pools/ApplicationPoolSupervisor.cs)): Rents a `NamedPipeClientStream`/UDS connection (`RentPipeConnectionAsync`), copies request headers into `List<KeyValuePair<string, string>>` + formats a `Forwarded` header, flushes binary `KiteIpcProtocol` frames to the worker `AssemblyLoadContext` (`Kite.TechEmpower.App`), and copies response headers and body frames back.
+   - **`kite-proxy`** ([`HttpProxyForwarder.cs`](./src/Kite.Server/Pools/HttpProxyForwarder.cs)): Pays two full HTTP/1.1 stacks plus an OS process hop per request—front-end Kestrel parse -> `HttpRequestMessage` allocation + header copy + `Forwarded`/`X-Forwarded-*` formatting -> `SocketsHttpHandler` over UDS -> child `Kite.TechEmpower.App` Kestrel parse/serialize -> response header copy and `CopyToAsync` body stream back out.
 
-### 3. Full PostgreSQL 18 Suite (`Kite [Edge Plugin]`)
+### 3. PostgreSQL 18 Suite (`Kite [Edge Plugin]`)
 
 Measured with `Npgsql 10.0.0` (`NpgsqlSlimDataSourceBuilder`, `NpgsqlBatch` pipelining, `No Reset On Close=true`) in [`TechEmpowerDb`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerDb.cs) via `./tfb --test kite --type db query update fortune cached-query`:
 
-| TFB Workload | Verification (`./tfb --mode verify`) | Peak / Headline (`req/s`) | Concurrency / Query Level | Avg Latency | Details |
-| :--- | :--- | ---: | :--- | :--- | :--- |
-| **`db`** | **PASS** (`512/512` queries) | **45,654.87** | `c=512` (`512` conns) | 11.01 ms | Single `SELECT id, randomnumber FROM world WHERE id = $1` per request |
-| **`fortune`** | **PASS** (`512/512` queries) | **41,883.87** | `c=512` (`512` conns) | 11.99 ms | `SELECT id, message FROM fortune`, append runtime row, ordinal sort, zero-alloc HTML UTF-8 encode |
-| **`query`** (`queries=1`) | **PASS** (`10240/10240` queries @ `20`) | **41,416.88** | `queries=1` (`c=512`) | 11.38 ms | 1 random `world` row read per request |
-| **`query`** (`queries=20`) | **PASS** (`10240/10240` queries @ `20`) | **17,635.40** | `queries=20` (`c=512`) | ~28 ms | 20 pipelined `world` `SELECT` queries per request via `NpgsqlBatch` (`352,708` SQL reads/s; **4.91x** vs pre-batch `3,593.57`) |
-| **`update`** (`queries=1`) | **WARN** (`10752/10752` queries, `0` failed tx) | **19,958.67** | `queries=1` (`c=512`) | 25.73 ms | Batched read + distinct-ID bulk `unnest` update |
-| **`update`** (`queries=20`) | **WARN** (`10752/10752` queries, `0` failed tx) | **6,832.38** | `queries=20` (`c=512`) | ~73 ms | 20 batched `SELECT`s + sorted collision-free `UPDATE world ... FROM unnest($1, $2)` per request (**2.10x** vs `3,256.20`) |
-| **`cached-query`** (`q=1`) | **PASS** | **175,054.80** | `queries=1` (`c=512`) | 2.82 ms | Warmed Postgres `world` flat-array cache served lock-free from `TechEmpowerEdgeMiddleware` |
-| **`cached-query`** (`q=100`) | **PASS** | **119,655.87** | `queries=100` (`c=512`) | 4.07 ms | 100 cached `WorldRow` items serialized dynamically per request (**375.07 MB/s**) |
+| TFB Workload | Verification (`./tfb --mode verify`) | Peak (`req/s`) | Concurrency / Queries | Avg Latency | Details |
+| :--- | :--- | ---: | :--- | ---: | :--- |
+| **`db`** | **PASS** (`512/512` queries) | **45,654.87** | `c=512` | 11.01 ms | Single `SELECT id, randomnumber FROM world WHERE id = $1` |
+| **`fortune`** | **PASS** (`512/512` queries) | **41,883.87** | `c=512` | 11.99 ms | Read `fortune`, append runtime row, ordinal sort, zero-alloc HTML UTF-8 encode |
+| **`query`** (`queries=1`) | **PASS** (`10240/10240` @ `20`) | **41,416.88** | `queries=1` (`c=512`) | 11.38 ms | 1 random `world` row read per request |
+| **`query`** (`queries=20`) | **PASS** (`10240/10240` @ `20`) | **17,635.40** | `queries=20` (`c=512`) | ~28 ms | 20 pipelined `SELECT`s per request via `NpgsqlBatch` (`352,708` SQL reads/s; **4.91x** vs unbatched `3,593.57`) |
+| **`update`** (`queries=1`) | **WARN** (`10752/10752`, `0` failed tx) | **19,958.67** | `queries=1` (`c=512`) | 25.73 ms | Batched read + distinct-ID bulk `unnest` update |
+| **`update`** (`queries=20`) | **WARN** (`10752/10752`, `0` failed tx) | **6,832.38** | `queries=20` (`c=512`) | ~73 ms | 20 batched `SELECT`s + sorted deadlock-free `UPDATE world ... FROM unnest($1, $2)` (**2.10x** vs `3,256.20`) |
+| **`cached-query`** (`q=1`) | **PASS** | **175,054.80** | `queries=1` (`c=512`) | 2.82 ms | Pre-warmed `world` flat-array cache in `TechEmpowerEdgeMiddleware` |
+| **`cached-query`** (`q=100`) | **PASS** | **119,655.87** | `queries=100` (`c=512`) | 4.07 ms | 100 cached `WorldRow` items serialized per request (**375.07 MB/s**) |
 
-*(Note: TFB `./tfb --mode verify` passes all 7 `kite` checks and both `kite-ipc` / `kite-proxy` checks with zero `tfb` audit issues; `update` reports `WARN` rather than `PASS` solely because Postgres' index scan during the bulk `UPDATE` increments heap `n_tup_fetch` alongside the 20 `SELECT`s, with exact `10,752/10,752` executed SQL statements and `0` failed transactions.)*
+*(TFB `./tfb --mode verify` passes all 7 `kite` tests and both `kite-ipc` / `kite-proxy` profiles with zero audit failures; `update` logs `WARN` only because Postgres counts index heap fetches during the bulk `UPDATE` alongside the 20 `SELECT`s, with `10,752/10,752` statements executed and `0` failed transactions.)*
 
-### 4. Benchmark Methodology & Important Disclaimers
-
-1. **Three Hosting Architectures Exercised**:
-   - `kite` (**Kite [Edge Plugin]**) executes `plaintext`, `json`, `cached-queries`, and all PostgreSQL 18 tests in-process via [`TechEmpowerEdgeMiddleware`](./benchmarks/techempower/Kite.TechEmpower.Plugin/TechEmpowerEdgeMiddleware.cs) after `HostRouteTable` site resolution and pipeline bitmask checks.
-   - `kite-ipc` (**Kite [Worker IPC]**) routes requests through `KiteRequestPipeline` -> `ApplicationPoolSupervisor` -> buffered binary `KiteIpcProtocol` over `NamedPipe` / Unix domain sockets into [`Kite.TechEmpower.App`](./benchmarks/techempower/Kite.TechEmpower.App/Program.cs) loaded inside a collectible `AssemblyLoadContext`.
-   - `kite-proxy` (**Kite [Out-Of-Process Proxy]**) forwards requests via `HttpProxyForwarder` over HTTP/1.1 Unix domain sockets (`useUnixDomainSocket: true`) to a managed child `Kite.TechEmpower.App` process (`dotnet`), explicitly disabling Kite's output cache and compression (`caching.enabled: false`) so upstream HTTP timing and dynamic `Date` headers are measured directly without cache shortcuts.
-2. **Benchmark-Specific Server Configuration**:
-   - To isolate request/worker/database capacity without disk I/O or tracing overhead, [`benchmarks/techempower/kite-data/config/server.json`](./benchmarks/techempower/kite-data/config/server.json) disables W3C/JSON access logging (`w3CLoggingEnabled: false`), OpenTelemetry/Prometheus instrumentation, compression, output caching, edge mesh coordination (`mesh.mode: "Disabled"`), and slowloris min-data-rate timers (`0`). Dockerfiles also set standard TFB `.NET 10` runtime flags (`DOTNET_GCDynamicAdaptationMode=0`, `DOTNET_ReadyToRun=0`, `DOTNET_HillClimbing_Disable=1`) and `Warning` log level.
-3. **Single-Host WSL2/Docker Environment (Not Comparable to Official TFB Citrine/Azure Runs)**:
-   - All tests were **informal local runs** on a single Windows host inside Docker Desktop / **WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`)** where the 12-thread `wrk` generator, `Kite.Server`, worker processes, and PostgreSQL 18 shared CPU cores and the virtual Docker bridge network (`tfb`).
-   - Because client, server, and database competed for local CPU and loopback sockets—rather than running on TechEmpower's isolated physical multi-node Citrine/Azure hardware—these figures must **not** be compared directly against published official TFB round rankings. Resource contention also drives timeout/read errors at extreme connection counts (`c=4096`/`c=16384`).
+### 4. Methodology & Local WSL2 Caveats
+- **Benchmark config**: [`benchmarks/techempower/kite-data/config/server.json`](./benchmarks/techempower/kite-data/config/server.json) turns off disk access logging (`w3CLoggingEnabled: false`), OpenTelemetry/Prometheus, compression, output caching, edge mesh (`mesh.mode: "Disabled"`), and min-data-rate timers so CPU/socket/Postgres throughput is measured rather than local SSD writes. Dockerfiles apply standard TFB `.NET 10` environment flags (`DOTNET_GCDynamicAdaptationMode=0`, `DOTNET_ReadyToRun=0`, `DOTNET_HillClimbing_Disable=1`).
+- **Not comparable to official Citrine hardware**: All numbers above come from local single-machine runs inside Docker Desktop / **WSL2 (`Linux 6.18.58.1-microsoft-standard-WSL2`)**, where `wrk`, `Kite.Server`, worker processes, and PostgreSQL 18 share the same host CPU cores and virtual Docker bridge (`tfb`). Only compare relative numbers within the same local run, not against multi-node Citrine/Azure TFB leaderboards.
 
 ---
 
-## Development & Verification Suite
+## Development & Test Suite
+
 ```bash
 dotnet build Kite.slnx
 dotnet test Kite.slnx
 ```
-Kite's test suite verifies zero-allocation core data structures (`Kite.UnitTests`), normative HTTP/TLS RFC compliance mapped in [`specs/rfc-requirements.json`](./specs/rfc-requirements.json) (`Kite.SpecTests`), and polyglot workers, ACME, L4 SNI passthrough, OTLP export, CLI workflows, and real WebView2 Chromium Desktop E2E responsiveness (`Kite.IntegrationTests`).
+
+The test suite is split into three projects:
+- **`Kite.UnitTests`**: Core data structures, routing trees, segmented buffers, and Log Store compression/Bloom indexing.
+- **`Kite.SpecTests`**: HTTP, caching, compression, and TLS RFC compliance mapped against [`specs/rfc-requirements.json`](./specs/rfc-requirements.json).
+- **`Kite.IntegrationTests`**: End-to-end polyglot workers, ACME issuance, L4 SNI passthrough, multi-instance Edge Mesh, OTLP & Log Store pipelines, CLI commands, and real WebView2 Chromium Desktop Studio E2E tests.
 
 ---
 

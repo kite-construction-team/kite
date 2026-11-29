@@ -79,6 +79,9 @@ public static class KiteCliRunner
             case "logstore":
                 return await RunLogStoreDaemonAsync(args, layout, output, ct).ConfigureAwait(false);
 
+            case "admin":
+                return await RunStandaloneAdminAsync(args, layout, output, ct).ConfigureAwait(false);
+
             case "schema":
                 return await ExportSchemaAsync(args, output, error, ct).ConfigureAwait(false);
 
@@ -120,19 +123,17 @@ public static class KiteCliRunner
         };
 
         await using var engine = new KiteServerEngine(layout, meshModeOverride: meshOverride);
-        HeadlessAdminHost? adminHost = null;
+        await engine.StartAsync(seedDefaultsIfEmpty: true, ct).ConfigureAwait(false);
 
-        int adminPort = int.TryParse(ReadOption(args, "--admin-port"), out int ap) ? ap : 0;
-        string? adminUnix = ReadOption(args, "--admin-unix");
-        string? adminToken = ReadOption(args, "--admin-token");
-        if (adminPort > 0 || !string.IsNullOrWhiteSpace(adminUnix))
+        HeadlessAdminHost? adminHost = null;
+        HeadlessAdminOptions? adminOpts = ResolveHeadlessAdminOptions(args, engine.ConfigMonitor.CurrentSnapshot.Server.AdminUi, forceEnable: false);
+        if (adminOpts is not null)
         {
-            adminHost = new HeadlessAdminHost(layout, new HeadlessAdminOptions(adminPort, adminUnix, adminToken));
+            adminHost = new HeadlessAdminHost(layout, adminOpts);
             await adminHost.StartAsync(ct).ConfigureAwait(false);
-            await output.WriteLineAsync($"Kite Headless Admin listening on loopback:{adminHost.ListeningPort}").ConfigureAwait(false);
+            await output.WriteLineAsync($"Kite Headless Admin listening on {adminHost.ListenSummary} (cookieSession={(adminOpts.EnableSessionCookie ? "HttpOnly" : "off")})").ConfigureAwait(false);
         }
 
-        await engine.StartAsync(seedDefaultsIfEmpty: true, ct).ConfigureAwait(false);
         string domainsLabel = engine.MeshHostedDomains.Count > 0 ? string.Join(", ", engine.MeshHostedDomains) : "*";
         await output.WriteLineAsync($"Kite.Server running (id={engine.InstanceId}, role={engine.MeshRole}, home={layout.RootDirectory}, hosts=[{domainsLabel}]).").ConfigureAwait(false);
         if (engine.ActivePortRemaps.Count > 0)
@@ -157,6 +158,53 @@ public static class KiteCliRunner
         if (adminHost is not null)
         {
             await adminHost.DisposeAsync().ConfigureAwait(false);
+        }
+
+        return 0;
+    }
+
+    private static HeadlessAdminOptions? ResolveHeadlessAdminOptions(string[] args, AdminUiConfig cfg, bool forceEnable)
+    {
+        int? cliPort = int.TryParse(ReadOption(args, "--admin-port") ?? (forceEnable ? ReadOption(args, "--port") : null), out int ap) ? ap : null;
+        string? cliHost = ReadOption(args, "--admin-host") ?? (forceEnable ? ReadOption(args, "--host") : null);
+        string? cliUnix = ReadOption(args, "--admin-unix") ?? (forceEnable ? ReadOption(args, "--unix-socket") : null);
+        string? cliBasic = ReadOption(args, "--admin-basic") ?? ReadOption(args, "--admin-auth") ?? (forceEnable ? ReadOption(args, "--basic") : null);
+        string? cliToken = ReadOption(args, "--admin-token") ?? (forceEnable ? ReadOption(args, "--token") : null);
+        bool disableCookie = args.Any(static a => string.Equals(a, "--no-admin-cookie", StringComparison.OrdinalIgnoreCase));
+
+        bool shouldStart = forceEnable || cfg.Enabled || cliPort is > 0 || !string.IsNullOrWhiteSpace(cliUnix);
+        if (!shouldStart)
+        {
+            return null;
+        }
+
+        HeadlessAdminOptions baseOpts = HeadlessAdminOptions.FromConfig(cfg);
+        return baseOpts with
+        {
+            Port = cliPort ?? baseOpts.Port,
+            ListenHost = !string.IsNullOrWhiteSpace(cliHost) ? cliHost.Trim() : baseOpts.ListenHost,
+            UnixSocketPath = !string.IsNullOrWhiteSpace(cliUnix) ? cliUnix.Trim() : baseOpts.UnixSocketPath,
+            BasicAuthCredentials = !string.IsNullOrWhiteSpace(cliBasic) ? cliBasic.Trim() : baseOpts.BasicAuthCredentials,
+            BearerToken = !string.IsNullOrWhiteSpace(cliToken) ? cliToken.Trim() : baseOpts.BearerToken,
+            EnableSessionCookie = disableCookie ? false : baseOpts.EnableSessionCookie
+        };
+    }
+
+    private static async Task<int> RunStandaloneAdminAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    {
+        ConfigSnapshot snap = await LoadSnapshotOnceAsync(layout, ct).ConfigureAwait(false);
+        HeadlessAdminOptions opts = ResolveHeadlessAdminOptions(args, snap.Server.AdminUi, forceEnable: true)!;
+        await using var adminHost = new HeadlessAdminHost(layout, opts);
+        await adminHost.StartAsync(ct).ConfigureAwait(false);
+        await output.WriteLineAsync($"Kite Headless Admin Studio listening on {adminHost.ListenSummary} (home={layout.RootDirectory}, cookieSession={(opts.EnableSessionCookie ? "HttpOnly" : "off")}).").ConfigureAwait(false);
+        await output.WriteLineAsync("Press Ctrl+C or SIGTERM to stop.").ConfigureAwait(false);
+
+        try
+        {
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
         }
 
         return 0;
@@ -562,7 +610,8 @@ public static class KiteCliRunner
         output.WriteLine("  init [--home <path>] [--host <name.localhost>]");
         output.WriteLine("  paths | info [--home <path>]");
         output.WriteLine("  ps    | instances");
-        output.WriteLine("  run [--home <path>] [--mesh <auto|leader|peer|off>] [--admin-port <port>] [--admin-token <token>]");
+        output.WriteLine("  run [--home <path>] [--mesh <auto|leader|peer|off>] [--admin-port <port>] [--admin-basic <user:pass>] [--admin-token <token>]");
+        output.WriteLine("  admin [--port <n>] [--host <ip>] [--unix-socket <path>] [--basic <user:pass>] [--token <secret>] [--home <path>]");
         output.WriteLine("  start [--home <path>]");
         output.WriteLine("  stop [--home <path>]");
         output.WriteLine("  status [--home <path>]");

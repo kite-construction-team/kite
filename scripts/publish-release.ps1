@@ -3,7 +3,7 @@
 .SYNOPSIS
     Publishes cross-platform self-contained Kite release archives (CLI, Server, Worker) and SHA256SUMS.txt.
 .PARAMETER Version
-    Semantic version (e.g. 1.1.0 or v1.1.0).
+    Semantic version (e.g. 1.2.0 or v1.2.0).
 .PARAMETER Rid
     One or more .NET Runtime Identifiers (win-x64, win-arm64, osx-x64, osx-arm64, linux-x64, linux-arm64).
 .PARAMETER OutputDir
@@ -13,7 +13,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.2.0",
     [string[]]$Rid = @("win-x64"),
     [string]$OutputDir = "dist",
     [switch]$IncludePortableSingleFile

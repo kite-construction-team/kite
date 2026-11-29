@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 $packageName  = 'kite'
 $version      = $env:ChocolateyPackageVersion
-if ([string]::IsNullOrWhiteSpace($version)) { $version = '1.1.0' }
+if ([string]::IsNullOrWhiteSpace($version)) { $version = '1.2.0' }
 $cleanVersion = $version.TrimStart('v', 'V')
 
 $toolsLocation = Get-ToolsLocation

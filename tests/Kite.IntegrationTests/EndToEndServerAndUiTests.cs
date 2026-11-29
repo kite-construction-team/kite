@@ -255,7 +255,7 @@ public sealed class EndToEndServerAndUiTests
             using InMemoryUiResponse idlePage = await uiHost.SendAsync("/?scope=server");
             Assert.Equal(200, idlePage.StatusCode);
             string idleHtml = await idlePage.ReadBodyAsStringAsync();
-            Assert.Contains("Kite Manager Studio v1.1.0", idleHtml);
+            Assert.Contains("Kite Manager Studio v1.2.0", idleHtml);
             Assert.DoesNotContain("Kite Manager Studio v10.0", idleHtml);
             Assert.DoesNotContain("M0,26 Q20,28 40,18 T80,20 T120,10 T160,8", idleHtml);
             Assert.Contains("id=\"spark-line\"", idleHtml);

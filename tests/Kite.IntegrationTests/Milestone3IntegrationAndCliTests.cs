@@ -256,6 +256,85 @@ public sealed class Milestone3IntegrationAndCliTests
     }
 
     [Fact]
+    public async Task HeadlessAdminHost_SupportsBasicAuth_FormLogin_AndHttpOnlySessionCookie()
+    {
+        string tempHome = Path.Combine(Path.GetTempPath(), $"kite-headless-cookie-{Guid.NewGuid():N}");
+        try
+        {
+            var layout = new KiteHomeLayout(tempHome);
+            var cfg = new AdminUiConfig
+            {
+                Enabled = true,
+                Port = 0,
+                BasicAuthUsername = "ops",
+                BasicAuthPassword = "correct-horse-battery",
+                BearerToken = "cli-automation-token",
+                EnableSessionCookie = true,
+                SessionCookieMaxAgeSeconds = 3600,
+                SessionCookieName = "kite_admin_session"
+            };
+
+            await using var adminHost = new HeadlessAdminHost(layout, HeadlessAdminOptions.FromConfig(cfg));
+            await adminHost.StartAsync();
+            var baseUri = new Uri($"http://127.0.0.1:{adminHost.ListeningPort}");
+
+            // 1. Unauthenticated browser request gets 401 + Basic WWW-Authenticate + HTML sign-in page
+            using var rawHandler = new HttpClientHandler { UseCookies = false, AllowAutoRedirect = false };
+            using var rawClient = new HttpClient(rawHandler) { BaseAddress = baseUri };
+            rawClient.DefaultRequestHeaders.Accept.ParseAdd("text/html");
+
+            HttpResponseMessage challenge = await rawClient.GetAsync("/?scope=server");
+            Assert.Equal(HttpStatusCode.Unauthorized, challenge.StatusCode);
+            Assert.Contains("Basic", challenge.Headers.WwwAuthenticate.ToString());
+            string loginHtml = await challenge.Content.ReadAsStringAsync();
+            Assert.Contains("/__kite/admin/login", loginHtml);
+
+            // 2. Authenticating once with Basic Auth issues HttpOnly + SameSite=Strict session cookie
+            var basicReq = new HttpRequestMessage(HttpMethod.Get, "/?scope=server");
+            basicReq.Headers.Authorization = new AuthenticationHeaderValue(
+                "Basic",
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("ops:correct-horse-battery")));
+            HttpResponseMessage basicResp = await rawClient.SendAsync(basicReq);
+            Assert.Equal(HttpStatusCode.OK, basicResp.StatusCode);
+
+            string setCookie = Assert.Single(basicResp.Headers.GetValues("Set-Cookie"));
+            Assert.Contains("kite_admin_session=", setCookie);
+            Assert.Contains("HttpOnly", setCookie, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("SameSite=Strict", setCookie, StringComparison.OrdinalIgnoreCase);
+
+            string cookiePair = setCookie.Split(';')[0];
+
+            // 3. Subsequent subrequests (/api/telemetry, HTML) succeed with ONLY the HttpOnly cookie (no Authorization header)
+            var cookieOnlyReq = new HttpRequestMessage(HttpMethod.Get, "/api/telemetry");
+            cookieOnlyReq.Headers.Add("Cookie", cookiePair);
+            HttpResponseMessage telemetryResp = await rawClient.SendAsync(cookieOnlyReq);
+            Assert.Equal(HttpStatusCode.OK, telemetryResp.StatusCode);
+            Assert.Contains("\"isOnline\":", await telemetryResp.Content.ReadAsStringAsync());
+
+            // 4. Form login via POST /__kite/admin/login also issues HttpOnly cookie, and /__kite/admin/logout revokes it
+            using var formResp = await rawClient.PostAsync(
+                "/__kite/admin/login",
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["username"] = "ops",
+                    ["password"] = "correct-horse-battery",
+                    ["returnUrl"] = "/?scope=pools"
+                }));
+            Assert.Equal(HttpStatusCode.SeeOther, formResp.StatusCode);
+            Assert.Equal("/?scope=pools", formResp.Headers.Location?.OriginalString);
+            Assert.Contains("HttpOnly", Assert.Single(formResp.Headers.GetValues("Set-Cookie")));
+
+            HttpResponseMessage logoutResp = await rawClient.GetAsync("/__kite/admin/logout");
+            Assert.Equal(HttpStatusCode.SeeOther, logoutResp.StatusCode);
+            Assert.Contains("Max-Age=0", Assert.Single(logoutResp.Headers.GetValues("Set-Cookie")));
+        }
+        finally
+        {
+            try { Directory.Delete(tempHome, true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task KiteInMemoryHost_SiteRoutingUpstreamsAcmeAndWafForms_PersistExtendedConfig()
     {
         string tempHome = Path.Combine(Path.GetTempPath(), $"kite-ui-m3-cfg-{Guid.NewGuid():N}");

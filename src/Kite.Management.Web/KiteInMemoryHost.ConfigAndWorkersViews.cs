@@ -534,6 +534,22 @@ public sealed partial class KiteInMemoryHost
                     srv.DistributedState.Enabled = redisEnabled;
                     srv.DistributedState.RedisHost = string.IsNullOrWhiteSpace(redisHost) ? "127.0.0.1" : redisHost;
                     srv.DistributedState.RedisPort = Math.Clamp(redisPort, 1, 65535);
+                    if (string.Equals(form.GetValueOrDefault("adminUiFieldsPresent"), "true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        srv.AdminUi.Enabled = string.Equals(form.GetValueOrDefault("adminUiEnabled"), "true", StringComparison.OrdinalIgnoreCase);
+                        if (int.TryParse(form.GetValueOrDefault("adminUiPort"), out int ap) && ap is > 0 and <= 65535)
+                        {
+                            srv.AdminUi.Port = ap;
+                        }
+                        string aUser = form.GetValueOrDefault("adminUiUsername", "").Trim();
+                        srv.AdminUi.BasicAuthUsername = string.IsNullOrEmpty(aUser) ? null : aUser;
+                        string aPass = form.GetValueOrDefault("adminUiPassword", "");
+                        if (!string.IsNullOrEmpty(aPass))
+                        {
+                            srv.AdminUi.BasicAuthPassword = aPass;
+                        }
+                        srv.AdminUi.EnableSessionCookie = string.Equals(form.GetValueOrDefault("adminUiSessionCookie"), "true", StringComparison.OrdinalIgnoreCase);
+                    }
                 }, ct).ConfigureAwait(false);
 
                 return (returnScope, targetSiteId, returnTab, "Updated HTTP/3 QUIC, OTLP Exporter, Redis State & Observability.");
@@ -1807,6 +1823,18 @@ public sealed partial class KiteInMemoryHost
                             <label class="flex items-center gap-1.5"><input type="checkbox" name="redisEnabled" value="true" {(srv.DistributedState.Enabled ? "checked" : "")} /> Redis Shared State</label>
                             <div><label>Redis Host</label><input type="text" name="redisHost" value="{Enc(srv.DistributedState.RedisHost)}" class="obsidian-input mt-1 font-mono" /></div>
                             <div><label>Redis Port</label><input type="number" name="redisPort" value="{srv.DistributedState.RedisPort}" min="1" max="65535" class="obsidian-input mt-1" /></div>
+                        </div>
+                        <div class="border-t border-surface-variant pt-2 flex flex-col gap-1.5">
+                            <input type="hidden" name="adminUiFieldsPresent" value="true" />
+                            <div class="flex items-center justify-between">
+                                <label class="flex items-center gap-1.5 text-secondary font-semibold"><input type="checkbox" name="adminUiEnabled" value="true" {(srv.AdminUi.Enabled ? "checked" : "")} /> Headless Web Studio (adminUi)</label>
+                                <label class="flex items-center gap-1.5"><input type="checkbox" name="adminUiSessionCookie" value="true" {(srv.AdminUi.EnableSessionCookie ? "checked" : "")} /> HttpOnly Session Cookie</label>
+                            </div>
+                            <div class="grid grid-cols-3 gap-2">
+                                <div><label>Admin Port</label><input type="number" name="adminUiPort" value="{srv.AdminUi.Port}" min="1" max="65535" class="obsidian-input mt-1" /></div>
+                                <div><label>Basic Username</label><input type="text" name="adminUiUsername" value="{Enc(srv.AdminUi.BasicAuthUsername ?? "")}" placeholder="admin" class="obsidian-input mt-1" /></div>
+                                <div><label>Basic Password</label><input type="password" name="adminUiPassword" value="" placeholder="{(!string.IsNullOrEmpty(srv.AdminUi.BasicAuthPassword) ? "(set)" : "password")}" class="obsidian-input mt-1" /></div>
+                            </div>
                         </div>
                         <div>
                             <label>Access Log Format</label>

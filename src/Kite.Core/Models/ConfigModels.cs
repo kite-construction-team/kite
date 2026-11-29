@@ -119,6 +119,7 @@ public sealed class ServerConfig
     public int StatusPublishIntervalMilliseconds { get; set; } = 1000;
     public HttpTransportConfig Transport { get; set; } = new();
     public ObservabilityConfig Observability { get; set; } = new();
+    public AdminUiConfig AdminUi { get; set; } = new();
     public List<UpstreamClusterConfig> Upstreams { get; set; } = [];
     public List<L4StreamProxyConfig> TcpStreams { get; set; } = [];
     public DistributedStateConfig DistributedState { get; set; } = new();
@@ -169,6 +170,20 @@ public sealed class ObservabilityConfig
     public string HealthEndpointPath { get; set; } = "/__kite/healthz";
     public string ReadyEndpointPath { get; set; } = "/__kite/readyz";
     public AccessLogFormat AccessLogFormat { get; set; } = AccessLogFormat.W3C;
+}
+
+public sealed class AdminUiConfig
+{
+    public bool Enabled { get; set; } = false;
+    public int Port { get; set; } = 9090;
+    public string ListenHost { get; set; } = "127.0.0.1";
+    public string? UnixSocketPath { get; set; }
+    public string? BasicAuthUsername { get; set; }
+    public string? BasicAuthPassword { get; set; }
+    public string? BearerToken { get; set; }
+    public bool EnableSessionCookie { get; set; } = true;
+    public int SessionCookieMaxAgeSeconds { get; set; } = 28_800;
+    public string SessionCookieName { get; set; } = "kite_admin_session";
 }
 
 public sealed class LogStoreConfig

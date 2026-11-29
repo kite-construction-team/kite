@@ -14,6 +14,7 @@ namespace Kite.Core.Serialization;
     UseStringEnumConverter = true,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(ServerConfig))]
+[JsonSerializable(typeof(AdminUiConfig))]
 [JsonSerializable(typeof(LogStoreConfig))]
 [JsonSerializable(typeof(ApplicationPoolConfig))]
 [JsonSerializable(typeof(SiteConfig))]
