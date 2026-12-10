@@ -496,9 +496,10 @@ public sealed class Milestone4IntegrationTests
             outWriter.GetStringBuilder().Clear();
             int histCode = await KiteCliRunner.ExecuteAsync(["history", "--home", tempHome], outWriter, errWriter);
             Assert.Equal(0, histCode);
-            string[] lines = outWriter.ToString().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
-            Assert.NotEmpty(lines);
-            string snapId = lines.First(l => l.Contains('|')).Split('|')[0].Trim();
+            string histText = outWriter.ToString();
+            System.Text.RegularExpressions.Match snapMatch = System.Text.RegularExpressions.Regex.Match(histText, @"\b\d{8}-\d{9}-[0-9a-f]{6}\b");
+            Assert.True(snapMatch.Success, $"Could not find snapshot ID in history output:\n{histText}");
+            string snapId = snapMatch.Value;
 
             outWriter.GetStringBuilder().Clear();
             int rbCode = await KiteCliRunner.ExecuteAsync(["rollback", snapId, "--home", tempHome], outWriter, errWriter);

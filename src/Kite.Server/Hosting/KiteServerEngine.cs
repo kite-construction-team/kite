@@ -587,6 +587,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
             }
         }
 
+        bool hadPortRemaps = _activePortRemaps.Count > 0;
         _activePortRemaps = new Dictionary<int, int>();
         if (listenerMap.Count == 0)
         {
@@ -601,6 +602,11 @@ public sealed class KiteServerEngine : IAsyncDisposable
             await app.StartAsync(ct).ConfigureAwait(false);
             _kestrelApp = app;
             _boundEndpointsSignature = desiredSignature;
+            if (hadPortRemaps)
+            {
+                IEnumerable<SiteConfig> unremappedSites = _meshCoordinator.BuildEffectiveSitesForRouting(snapshot, _activePortRemaps);
+                Interlocked.Exchange(ref _routeTable, new HostRouteTable(unremappedSites, snapshot.Server));
+            }
         }
         catch (Exception ex) when (
             _meshCoordinator.Role != InstanceRole.MeshPeer &&

@@ -4,6 +4,7 @@ using System.Security;
 using System.Text;
 using Kite.Core.Storage;
 using Kite.Management.Core;
+using Spectre.Console;
 
 namespace Kite.Cli;
 
@@ -72,15 +73,17 @@ public static class KiteServiceManager
 
     internal static void PrintServiceUsage(TextWriter output)
     {
-        output.WriteLine("Usage: kite service <install|uninstall|start|stop|restart|status> [options]");
-        output.WriteLine("Options:");
-        output.WriteLine("  --name <serviceName>     Service / unit identifier (default: Kite / kite)");
-        output.WriteLine("  --home <path>            Explicit KITE_HOME directory");
-        output.WriteLine("  --engine-only            Run Kite.Server directly instead of 'kite run'");
-        output.WriteLine("  --admin-port <port>      Enable Headless Web Studio inside service");
-        output.WriteLine("  --admin-basic <u:p>      Protect Headless Web Studio with Basic Auth + HttpOnly cookie");
-        output.WriteLine("  --admin-token <secret>   Protect Headless Web Studio with Bearer token");
-        output.WriteLine("  --dry-run                Print service definition / command without applying changes");
+        IAnsiConsole console = KiteConsole.Create(output);
+        KiteConsole.WriteBanner(console, "Kite OS Service Manager", "Usage: kite service <install|uninstall|start|stop|restart|status> [options]");
+        Table tbl = KiteConsole.CreateTable("Option", "Description");
+        tbl.AddRow("[bold cyan1]--name <serviceName>[/]", "Service / unit identifier (default: Kite / kite)");
+        tbl.AddRow("[bold cyan1]--home <path>[/]", "Explicit KITE_HOME directory");
+        tbl.AddRow("[bold cyan1]--engine-only[/]", "Run Kite.Server directly instead of 'kite run'");
+        tbl.AddRow("[bold cyan1]--admin-port <port>[/]", "Enable Headless Web Studio inside service");
+        tbl.AddRow("[bold cyan1]--admin-basic <u:p>[/]", "Protect Headless Web Studio with Basic Auth + HttpOnly cookie");
+        tbl.AddRow("[bold cyan1]--admin-token <secret>[/]", "Protect Headless Web Studio with Bearer token");
+        tbl.AddRow("[bold cyan1]--dry-run[/]", "Print raw service definition / commands without modifying the host");
+        console.Write(tbl);
     }
 
     internal static string SanitizeServiceName(string raw)

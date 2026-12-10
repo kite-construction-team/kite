@@ -10,4 +10,7 @@
     <ProjectReference Include="..\Kite.Management.Core\Kite.Management.Core.csproj" />
     <ProjectReference Include="..\Kite.Management.Web\Kite.Management.Web.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Spectre.Console" Version="0.57.2" />
+  </ItemGroup>
 </Project>

@@ -9,7 +9,7 @@ using Microsoft.Extensions.Hosting.WindowsServices;
 if (args.Length > 0 && args[0] is "--version" or "-v" or "version")
 {
     string info = typeof(KiteServerEngine).Assembly
-        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "1.3.0";
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "1.4.0";
     int plusIdx = info.IndexOf('+');
     Console.WriteLine($"kite-server {(plusIdx > 0 ? info[..plusIdx] : info)} ({RuntimeInformation.RuntimeIdentifier})");
     return;

@@ -46,8 +46,8 @@ public sealed class ConfigSnapshotHistoryService
             await File.WriteAllBytesAsync(Path.Combine(snapDir, "server.json"), bytes, ct).ConfigureAwait(false);
         }
 
-        await CopyJsonFilesAsync(_layout.PoolsConfigDirectory, snapPoolsDir, sha, ct).ConfigureAwait(false);
-        await CopyJsonFilesAsync(_layout.SitesConfigDirectory, snapSitesDir, sha, ct).ConfigureAwait(false);
+        await CopyJsonFilesAsync(_layout.PoolsConfigDirectory, snapPoolsDir, KiteHomeLayout.PoolConfigSearchPattern, sha, ct).ConfigureAwait(false);
+        await CopyJsonFilesAsync(_layout.SitesConfigDirectory, snapSitesDir, KiteHomeLayout.SiteConfigSearchPattern, sha, ct).ConfigureAwait(false);
 
         var summary = new ConfigSnapshotSummary
         {
@@ -100,7 +100,7 @@ public sealed class ConfigSnapshotHistoryService
         await AppendFileDiffAsync(sb, "server.json", Path.Combine(snapDir, "server.json"), _layout.ServerConfigPath, ct)
             .ConfigureAwait(false);
 
-        foreach (string name in CollectRelativeJsonNames(Path.Combine(snapDir, "pools"), _layout.PoolsConfigDirectory))
+        foreach (string name in CollectRelativeJsonNames(Path.Combine(snapDir, "pools"), _layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern))
         {
             await AppendFileDiffAsync(
                 sb,
@@ -110,7 +110,7 @@ public sealed class ConfigSnapshotHistoryService
                 ct).ConfigureAwait(false);
         }
 
-        foreach (string name in CollectRelativeJsonNames(Path.Combine(snapDir, "sites"), _layout.SitesConfigDirectory))
+        foreach (string name in CollectRelativeJsonNames(Path.Combine(snapDir, "sites"), _layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern))
         {
             await AppendFileDiffAsync(
                 sb,
@@ -141,8 +141,8 @@ public sealed class ConfigSnapshotHistoryService
             await AtomicJsonStore.WriteBytesAtomicAsync(_layout.ServerConfigPath, serverBytes, ct).ConfigureAwait(false);
         }
 
-        await RestoreDirectoryJsonAsync(Path.Combine(snapDir, "pools"), _layout.PoolsConfigDirectory, ct).ConfigureAwait(false);
-        await RestoreDirectoryJsonAsync(Path.Combine(snapDir, "sites"), _layout.SitesConfigDirectory, ct).ConfigureAwait(false);
+        await RestoreDirectoryJsonAsync(Path.Combine(snapDir, "pools"), _layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern, ct).ConfigureAwait(false);
+        await RestoreDirectoryJsonAsync(Path.Combine(snapDir, "sites"), _layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern, ct).ConfigureAwait(false);
         return true;
     }
 
@@ -153,14 +153,14 @@ public sealed class ConfigSnapshotHistoryService
         return Path.Combine(_layout.HistoryDirectory, sanitized);
     }
 
-    private static async Task CopyJsonFilesAsync(string srcDir, string dstDir, IncrementalHash sha, CancellationToken ct)
+    private static async Task CopyJsonFilesAsync(string srcDir, string dstDir, string searchPattern, IncrementalHash sha, CancellationToken ct)
     {
         if (!Directory.Exists(srcDir))
         {
             return;
         }
 
-        foreach (string file in Directory.EnumerateFiles(srcDir, "*.json").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+        foreach (string file in Directory.EnumerateFiles(srcDir, searchPattern).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
         {
             if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
             {
@@ -172,14 +172,14 @@ public sealed class ConfigSnapshotHistoryService
         }
     }
 
-    private static async Task RestoreDirectoryJsonAsync(string snapSubDir, string liveSubDir, CancellationToken ct)
+    private static async Task RestoreDirectoryJsonAsync(string snapSubDir, string liveSubDir, string searchPattern, CancellationToken ct)
     {
         Directory.CreateDirectory(liveSubDir);
         var restoredNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (Directory.Exists(snapSubDir))
         {
-            foreach (string file in Directory.EnumerateFiles(snapSubDir, "*.json"))
+            foreach (string file in Directory.EnumerateFiles(snapSubDir, searchPattern))
             {
                 string name = Path.GetFileName(file);
                 restoredNames.Add(name);
@@ -188,7 +188,7 @@ public sealed class ConfigSnapshotHistoryService
             }
         }
 
-        foreach (string liveFile in Directory.EnumerateFiles(liveSubDir, "*.json").ToList())
+        foreach (string liveFile in Directory.EnumerateFiles(liveSubDir, searchPattern).ToList())
         {
             string name = Path.GetFileName(liveFile);
             if (!restoredNames.Contains(name))
@@ -198,16 +198,16 @@ public sealed class ConfigSnapshotHistoryService
         }
     }
 
-    private static IEnumerable<string> CollectRelativeJsonNames(string dirA, string dirB)
+    private static IEnumerable<string> CollectRelativeJsonNames(string dirA, string dirB, string searchPattern)
     {
         var set = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(dirA))
         {
-            foreach (string f in Directory.EnumerateFiles(dirA, "*.json")) set.Add(Path.GetFileName(f));
+            foreach (string f in Directory.EnumerateFiles(dirA, searchPattern)) set.Add(Path.GetFileName(f));
         }
         if (Directory.Exists(dirB))
         {
-            foreach (string f in Directory.EnumerateFiles(dirB, "*.json")) set.Add(Path.GetFileName(f));
+            foreach (string f in Directory.EnumerateFiles(dirB, searchPattern)) set.Add(Path.GetFileName(f));
         }
         return set;
     }

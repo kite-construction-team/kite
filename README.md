@@ -28,20 +28,20 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 Release archives are self-contained and bundle both **`kite`** (the CLI) and **`kite-server`** (`Kite.Server`). You do not need a `.NET 10` runtime installed on the target machine.
 
 ### Windows
-- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.3.0)):
+- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.4.0)):
   ```powershell
   winget install KiteConstructionTeam.Kite
   ```
 - **Portable `.zip` archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
-  Download `kite-v1.3.0-win-x64.zip` (or `kite-v1.3.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
+  Download `kite-v1.4.0-win-x64.zip` (or `kite-v1.4.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
 
 ### macOS
 - **Release archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
   ```bash
   # Apple Silicon (swap osx-arm64 for osx-x64 on Intel Macs)
-  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.3.0/kite-v1.3.0-osx-arm64.tar.gz
+  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.4.0/kite-v1.4.0-osx-arm64.tar.gz
   mkdir -p ~/.local/share/kite/app ~/.local/bin
-  tar -xzf kite-v1.3.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
+  tar -xzf kite-v1.4.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
   ln -sf ~/.local/share/kite/app/kite ~/.local/bin/kite
   ln -sf ~/.local/share/kite/app/Kite.Server ~/.local/bin/kite-server
   ```
@@ -76,7 +76,7 @@ dotnet run --project src/Kite.Desktop.WinForms
 ```
 Studio hosts its UI inside WebView2 over an in-memory bridge (`http://kite.localhost` -> `KiteInMemoryHost`), opening zero local management TCP ports.
 
-On first launch, Kite seeds `kite-data/config/server.json`, `config/pools/default-pool.json`, and `config/sites/default-site.json` bound to `:80` and `:443` (with a local development certificate). If `:80` or `:443` is already taken by IIS/nginx or restricted by OS permissions, Kite falls back to `:8080` / `:8443` and logs the active mapping.
+On first launch, Kite seeds `kite-data/config/server.json`, `config/pools/default-pool.pool.json`, and `config/sites/default-site.site.json` bound to `:80` and `:443` (with a local development certificate). If `:80` or `:443` is already taken by IIS/nginx or restricted by OS permissions, Kite falls back to `:8080` / `:8443` and logs the active mapping.
 
 ![Kite Manager Studio — Dashboard & Live Telemetry](./docs/images/studio-dashboard.png)
 
@@ -203,8 +203,8 @@ Run `kite paths` anytime to see which directory won. Inside `KITE_HOME`, the lay
 <KITE_HOME>/
 ├── config/
 │   ├── server.json            # Global Kestrel limits, HTTP/3, Upstreams, TCP Streams, Redis, Server-level Features
-│   ├── pools/<poolId>.json    # Worker processes, WorkerCount, Autoscale Min/Max, Env Vars, Recycling, Sidecars
-│   ├── sites/<siteId>.json    # Bindings (ports/hosts/PFX), Apps, VirtualDirs, Site-level Features & Routes
+│   ├── pools/<poolId>.pool.json  # Worker processes, WorkerCount, Autoscale Min/Max, Env Vars, Recycling, Sidecars
+│   ├── sites/<siteId>.site.json  # Bindings (ports/hosts/PFX), Apps, VirtualDirs, Site-level Features & Routes
 │   ├── certs/                 # ACME account (acme-account.json) & provisioned <domain>.pfx files
 │   └── .history/              # Timestamped snapshots captured automatically before saves/imports
 ├── plugins/                   # Hot-reloadable C# IKiteEdgeMiddleware DLLs
@@ -214,8 +214,8 @@ Run `kite paths` anytime to see which directory won. Inside `KITE_HOME`, the lay
 
 ### 2. Sites vs. Application Pools
 Kite splits configuration the same way IIS does, for good reason:
-- **Sites (`config/sites/<id>.json`)** own *network and HTTP behavior*: port/host/TLS bindings, physical paths, `hostingMode`, executable commands, gateway routes, auth, WAF, and caching.
-- **Application Pools (`config/pools/<id>.json`)** own *OS processes and lifecycle*: worker count, scale-to-zero / autoscale bounds, Unix domain sockets, `.NET` GC mode, environment variables, sidecars, memory/request recycle thresholds, and crash circuit-breaking.
+- **Sites (`config/sites/<id>.site.json`)** own *network and HTTP behavior*: port/host/TLS bindings, physical paths, `hostingMode`, executable commands, gateway routes, auth, WAF, and caching.
+- **Application Pools (`config/pools/<id>.pool.json`)** own *OS processes and lifecycle*: worker count, scale-to-zero / autoscale bounds, Unix domain sockets, `.NET` GC mode, environment variables, sidecars, memory/request recycle thresholds, and crash circuit-breaking.
 
 Every site's `rootApplication` (and any `nestedApplications`) references a `poolId`. Multiple sites can share one pool, or each microservice can sit in its own isolated pool.
 
@@ -228,7 +228,7 @@ Writes use temp-file + atomic rename. `FileSystemConfigMonitor` watches `config/
 Sites default to `"inheritServerDefaults": true`, which applies global settings from `server.json` -> `features`.
 
 > [!IMPORTANT]
-> Whenever you customize `features` on a specific site (`config/sites/<id>.json`)—such as SPA fallback, URL rewrites, custom headers, rate limits, or ACME—set `"inheritServerDefaults": false` inside that site's `"features"` object. Otherwise `server.json` defaults continue to take precedence. (Desktop Studio flips this flag automatically when you save site-scoped rules.)
+> Whenever you customize `features` on a specific site (`config/sites/<id>.site.json`)—such as SPA fallback, URL rewrites, custom headers, rate limits, or ACME—set `"inheritServerDefaults": false` inside that site's `"features"` object. Otherwise `server.json` defaults continue to take precedence. (Desktop Studio flips this flag automatically when you save site-scoped rules.)
 
 When debugging config changes, reach for `kite validate` and `kite route-test <url>` before guessing.
 
@@ -238,7 +238,7 @@ When debugging config changes, reach for `kite validate` and `kite route-test <u
 
 `StaticOnly` mode serves files straight from disk using a span-based `VirtualPathTree`, RFC 9110 `ETag` / `Last-Modified` (`304 Not Modified`), byte-range streaming (`206 Partial Content` / `416`), pre-compressed sidecars, `103 Early Hints` link headers, and an LOH-free in-memory output cache (`SegmentedBufferStream`).
 
-### Example: Static Documentation & SPA (`config/sites/static-docs.json`)
+### Example: Static Documentation & SPA (`config/sites/static-docs.site.json`)
 ```json
 {
   "$schema": "../schemas/site.v1.schema.json",
@@ -335,7 +335,7 @@ Kite supports three dynamic `hostingMode` strategies, which you can mix within a
 
 Here is a Python FastAPI setup that scales down to zero workers when idle, scales out to 6 workers under load, recycles gracefully at 04:00 UTC, and runs a companion Node sidecar:
 
-**Pool (`config/pools/python-autoscale-pool.json`)**:
+**Pool (`config/pools/python-autoscale-pool.pool.json`)**:
 ```json
 {
   "$schema": "../schemas/pool.v1.schema.json",
@@ -380,7 +380,7 @@ Here is a Python FastAPI setup that scales down to zero workers when idle, scale
 }
 ```
 
-**Site (`config/sites/fastapi-site.json`)**:
+**Site (`config/sites/fastapi-site.site.json`)**:
 ```json
 {
   "$schema": "../schemas/site.v1.schema.json",
@@ -520,7 +520,7 @@ Inside a site's `"features"` (`"inheritServerDefaults": false`), you can layer `
 2. **ACME certificate** stored at `<KITE_HOME>/config/certs/<sanitized-host>.pfx`.
 3. **Development fallback**: Local `.NET` `localhost` developer certificate if available, or an in-memory self-signed SAN certificate for local testing.
 
-### Manual Certificate, HSTS, `308` Redirect & mTLS (`config/sites/secure-app.json`)
+### Manual Certificate, HSTS, `308` Redirect & mTLS (`config/sites/secure-app.site.json`)
 ```json
 {
   "$schema": "../schemas/site.v1.schema.json",
@@ -796,7 +796,8 @@ If you work across several repositories locally, you don't have to juggle port n
 | :--- | :--- |
 | `kite --version` / `version` | Print CLI version and target RID |
 | `kite paths` / `info [--home <path>]` | Show resolved `KITE_HOME`, `KITE_REGISTRY_DIR`, and binary locations |
-| `kite init [--home <path>] [--host <name.localhost>]` | Scaffold a `.kite/` workspace in the current project |
+| `kite wizard [--home <path>]` | Launch the interactive `Spectre.Console` setup wizard (workspaces, `*.site.json`, `*.pool.json`, Headless Studio, OS services) |
+| `kite init [--home <path>] [--host <name.localhost>] [--wizard]` | Scaffold a `.kite/` workspace in the current project (or launch the setup wizard) |
 | `kite ps` / `kite instances` | List live Kite instances on the machine (`MeshLeader`, `MeshPeer`, `Standalone`) |
 | `kite run [--home <path>] [--mesh <auto\|leader\|peer\|off>] [--admin-port <port>] [--admin-basic <user:pass>] [--admin-token <token>]` | Run `Kite.Server` in the foreground (with optional Headless Web Studio) |
 | `kite admin [--port <n>] [--host <ip>] [--unix-socket <path>] [--basic <user:pass>] [--token <secret>] [--home <path>]` | Run the Headless Web Studio standalone against a `KITE_HOME` |
@@ -804,7 +805,7 @@ If you work across several repositories locally, you don't have to juggle port n
 | `kite start [--home <path>]` | Launch `Kite.Server` as a background daemon |
 | `kite stop [--home <path>]` | Stop the background `Kite.Server` daemon |
 | `kite status [--home <path>]` | Print daemon health, PID, active bindings, and request totals |
-| `kite validate [--home <path>]` | Validate `server.json`, `pools/*.json`, and `sites/*.json` schemas and cross-references |
+| `kite validate [--home <path>]` | Validate `server.json`, `pools/*.pool.json`, and `sites/*.site.json` schemas, filenames, and cross-references |
 | `kite reload [--home <path>]` | Trigger a config check and print the active snapshot summary |
 | `kite route-test <url> [--home <path>]` | Dry-run host/SNI, virtual path, gateway route, and rewrite resolution |
 | `kite certs status [--home <path>]` | List bound certificates, ACME status, thumbprints, and expiration dates |
@@ -857,7 +858,7 @@ The gaps in the table come down to three distinct architectural boundaries:
    - **Pre-pipeline WebSocket check** ([`KiteServerEngine.cs`](./src/Kite.Server/Hosting/KiteServerEngine.cs)): Every request passes through `app.Run(ctx => ctx.Request.Headers.Upgrade.Count > 0 ? wsPipelineDelegate(ctx) : _pipeline.ExecuteAsync(ctx))`, adding an `Upgrade` header lookup and delegate hop.
    - **Telemetry counters & latency sampling** ([`KiteRequestPipeline.cs`](./src/Kite.Server/Pipeline/KiteRequestPipeline.cs)): Fetches the `[ThreadStatic]` `ThreadTelemetrySlot`, runs `Volatile.Write` updates on `Entered`, `siteSlot.Requests`, `Status2xx` (global + site), and `Completed`, inspects `ContentLength` and `Path.Value`, and samples `Stopwatch.GetTimestamp()` once every 64 requests (`(entered & 63) == 1`).
    - **RFC 9112 `Host` validation & virtual-host routing** ([`HostRouteTable.cs`](./src/Kite.Core/Routing/HostRouteTable.cs)): Validates single `Host` header presence (`ValidateHostHeader`) and queries `FrozenDictionary<int, PortRouteGroup>` (`TryMatchSite`, checking named hosts before falling back to wildcard `*`).
-   - **Default security headers on every response** ([`CustomHeadersAndCorsModule.cs`](./src/Kite.Server/HttpModules/CustomHeadersAndCorsModule.cs)): With `stripServerHeader: false` in [`server.json`](./benchmarks/techempower/kite-data/config/server.json) and `inheritServerDefaults: true` in [`default-site.json`](./benchmarks/techempower/kite-data/config/sites/default-site.json), Kite writes `Server: Kite/2.0` and `X-Content-Type-Options: nosniff` onto every response—two extra header mutations and extra wire bytes that `aspnetcore-minimal` omits.
+   - **Default security headers on every response** ([`CustomHeadersAndCorsModule.cs`](./src/Kite.Server/HttpModules/CustomHeadersAndCorsModule.cs)): With `stripServerHeader: false` in [`server.json`](./benchmarks/techempower/kite-data/config/server.json) and `inheritServerDefaults: true` in [`default-site.site.json`](./benchmarks/techempower/kite-data/config/sites/default-site.site.json), Kite writes `Server: Kite/2.0` and `X-Content-Type-Options: nosniff` onto every response—two extra header mutations and extra wire bytes that `aspnetcore-minimal` omits.
    - **Collectible `AssemblyLoadContext` dispatch & socket scheduling** ([`EdgePluginHost.cs`](./src/Kite.Server/Plugins/EdgePluginHost.cs), [`ConfigModels.cs`](./src/Kite.Core/Models/ConfigModels.cs)): Dispatches through `IKiteEdgeMiddleware` and `FinalizeRequest`. In addition, `TransportConfig.EnableInlineSocketScheduling` defaults to `false` (and is left at default in `server.json`), so Kestrel's `UnsafePreferInlineScheduling` stays off and socket continuations bounce through the `.NET` ThreadPool instead of running inline on I/O threads.
 
 3. **`kite-ipc` (90.5k) & `kite-proxy` (86.6k) vs. In-Process `kite` (1.09M)**

@@ -79,7 +79,7 @@ public sealed class KiteManagementService
                 ct).ConfigureAwait(false);
         }
 
-        if (!Directory.EnumerateFiles(_layout.PoolsConfigDirectory, "*.json").Any())
+        if (!Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern).Any())
         {
             var defaultPool = new ApplicationPoolConfig
             {
@@ -102,7 +102,7 @@ public sealed class KiteManagementService
                 ct).ConfigureAwait(false);
         }
 
-        if (!Directory.EnumerateFiles(_layout.SitesConfigDirectory, "*.json").Any())
+        if (!Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern).Any())
         {
             string defaultStaticRoot = Path.Combine(_layout.RootDirectory, "wwwroot", "default-site");
             Directory.CreateDirectory(defaultStaticRoot);
@@ -174,12 +174,12 @@ public sealed class KiteManagementService
 
         bool isServerOnline = IsServerProcessRunning(serverStatus);
 
-        var pools = new List<PoolCompositeView>();
+        var poolsById = new Dictionary<string, (ApplicationPoolConfig Config, string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(_layout.PoolsConfigDirectory))
         {
-            foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, "*.json").OrderBy(f => f))
+            foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern).OrderBy(f => f))
             {
-                if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
+                if (!KiteHomeLayout.IsPoolConfigFile(file))
                 {
                     continue;
                 }
@@ -191,21 +191,33 @@ public sealed class KiteManagementService
 
                 if (poolCfg is not null)
                 {
-                    var (poolStatus, _) = await AtomicJsonStore.ReadWithHashAsync(
-                        _layout.GetPoolStatusPath(poolCfg.Id),
-                        KiteJsonContext.Default.ApplicationPoolStatus,
-                        ct).ConfigureAwait(false);
-                    pools.Add(new PoolCompositeView(poolCfg, poolStatus, isServerOnline));
+                    DateTime writeUtc = File.GetLastWriteTimeUtc(file);
+                    string canonicalPath = _layout.GetPoolConfigPath(poolCfg.Id);
+                    if (!poolsById.TryGetValue(poolCfg.Id, out var prevPool) ||
+                        KiteHomeLayout.ShouldPreferConfigFile(prevPool.FilePath, prevPool.LastWriteUtc, file, writeUtc, canonicalPath))
+                    {
+                        poolsById[poolCfg.Id] = (poolCfg, file, writeUtc);
+                    }
                 }
             }
         }
 
-        var sites = new List<SiteCompositeView>();
+        var pools = new List<PoolCompositeView>(poolsById.Count);
+        foreach (var entry in poolsById.Values.OrderBy(static e => e.Config.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            var (poolStatus, _) = await AtomicJsonStore.ReadWithHashAsync(
+                _layout.GetPoolStatusPath(entry.Config.Id),
+                KiteJsonContext.Default.ApplicationPoolStatus,
+                ct).ConfigureAwait(false);
+            pools.Add(new PoolCompositeView(entry.Config, poolStatus, isServerOnline));
+        }
+
+        var sitesById = new Dictionary<string, (SiteConfig Config, string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
         if (Directory.Exists(_layout.SitesConfigDirectory))
         {
-            foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, "*.json").OrderBy(f => f))
+            foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern).OrderBy(f => f))
             {
-                if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
+                if (!KiteHomeLayout.IsSiteConfigFile(file))
                 {
                     continue;
                 }
@@ -217,13 +229,25 @@ public sealed class KiteManagementService
 
                 if (siteCfg is not null)
                 {
-                    var (siteStatus, _) = await AtomicJsonStore.ReadWithHashAsync(
-                        _layout.GetSiteStatusPath(siteCfg.Id),
-                        KiteJsonContext.Default.SiteStatus,
-                        ct).ConfigureAwait(false);
-                    sites.Add(new SiteCompositeView(siteCfg, siteStatus, isServerOnline));
+                    DateTime writeUtc = File.GetLastWriteTimeUtc(file);
+                    string canonicalPath = _layout.GetSiteConfigPath(siteCfg.Id);
+                    if (!sitesById.TryGetValue(siteCfg.Id, out var prevSite) ||
+                        KiteHomeLayout.ShouldPreferConfigFile(prevSite.FilePath, prevSite.LastWriteUtc, file, writeUtc, canonicalPath))
+                    {
+                        sitesById[siteCfg.Id] = (siteCfg, file, writeUtc);
+                    }
                 }
             }
+        }
+
+        var sites = new List<SiteCompositeView>(sitesById.Count);
+        foreach (var entry in sitesById.Values.OrderBy(static e => e.Config.Id, StringComparer.OrdinalIgnoreCase))
+        {
+            var (siteStatus, _) = await AtomicJsonStore.ReadWithHashAsync(
+                _layout.GetSiteStatusPath(entry.Config.Id),
+                KiteJsonContext.Default.SiteStatus,
+                ct).ConfigureAwait(false);
+            sites.Add(new SiteCompositeView(entry.Config, siteStatus, isServerOnline));
         }
 
         var snapshot = new ManagementWorkspaceSnapshot(_layout.RootDirectory, serverCfg, serverStatus, pools, sites, isServerOnline);
@@ -584,23 +608,31 @@ public sealed class KiteManagementService
         InvalidateCache();
     }
 
-    public async ValueTask SavePoolConfigAsync(ApplicationPoolConfig pool, CancellationToken ct = default)
+    public ValueTask SavePoolConfigAsync(ApplicationPoolConfig pool, CancellationToken ct = default) =>
+        SavePoolConfigAsync(pool, previousPoolId: null, ct);
+
+    public async ValueTask SavePoolConfigAsync(ApplicationPoolConfig pool, string? previousPoolId, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(pool);
-        KiteConfigVersion.EnsureSupported(pool.ConfigVersion, $"config/pools/{pool.Id}.json");
+        pool.Id = pool.Id.Trim();
+        KiteConfigVersion.EnsureSupported(pool.ConfigVersion, $"config/pools/{pool.Id}{KiteHomeLayout.PoolConfigExtension}");
         string poolPath = _layout.GetPoolConfigPath(pool.Id);
-        await CapturePreSaveSnapshotIfExistingAsync(poolPath, $"Update pool '{pool.Id}'", "pool", pool.Id, ct).ConfigureAwait(false);
+        string? existingPath = File.Exists(poolPath)
+            ? poolPath
+            : await ResolveExistingPoolConfigPathAsync(previousPoolId ?? pool.Id, ct).ConfigureAwait(false);
+        await CapturePreSaveSnapshotIfExistingAsync(existingPath ?? poolPath, $"Update pool '{pool.Id}'", "pool", pool.Id, ct).ConfigureAwait(false);
         await AtomicJsonStore.WriteAtomicAsync(
             poolPath,
             pool,
             KiteJsonContext.Default.ApplicationPoolConfig,
             ct).ConfigureAwait(false);
+        await CleanupDuplicatePoolFilesAsync(pool.Id, previousPoolId, poolPath, ct).ConfigureAwait(false);
         InvalidateCache();
     }
 
     public async ValueTask<bool> SetPoolDesiredStateAsync(string poolId, DesiredResourceState state, CancellationToken ct = default)
     {
-        string path = _layout.GetPoolConfigPath(poolId);
+        string path = await ResolveExistingPoolConfigPathAsync(poolId, ct).ConfigureAwait(false);
         var (pool, _) = await AtomicJsonStore.ReadWithHashAsync(path, KiteJsonContext.Default.ApplicationPoolConfig, ct).ConfigureAwait(false);
         if (pool is null)
         {
@@ -614,7 +646,7 @@ public sealed class KiteManagementService
 
     public async ValueTask<long?> RecyclePoolAsync(string poolId, CancellationToken ct = default)
     {
-        string path = _layout.GetPoolConfigPath(poolId);
+        string path = await ResolveExistingPoolConfigPathAsync(poolId, ct).ConfigureAwait(false);
         var (pool, _) = await AtomicJsonStore.ReadWithHashAsync(path, KiteJsonContext.Default.ApplicationPoolConfig, ct).ConfigureAwait(false);
         if (pool is null)
         {
@@ -626,24 +658,32 @@ public sealed class KiteManagementService
         return pool.RecycleVersion;
     }
 
-    public async ValueTask SaveSiteConfigAsync(SiteConfig site, CancellationToken ct = default)
+    public ValueTask SaveSiteConfigAsync(SiteConfig site, CancellationToken ct = default) =>
+        SaveSiteConfigAsync(site, previousSiteId: null, ct);
+
+    public async ValueTask SaveSiteConfigAsync(SiteConfig site, string? previousSiteId, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(site);
-        KiteConfigVersion.EnsureSupported(site.ConfigVersion, $"config/sites/{site.Id}.json");
+        site.Id = site.Id.Trim();
+        KiteConfigVersion.EnsureSupported(site.ConfigVersion, $"config/sites/{site.Id}{KiteHomeLayout.SiteConfigExtension}");
         string sitePath = _layout.GetSiteConfigPath(site.Id);
-        await CapturePreSaveSnapshotIfExistingAsync(sitePath, $"Update site '{site.Id}'", "site", site.Id, ct).ConfigureAwait(false);
+        string? existingPath = File.Exists(sitePath)
+            ? sitePath
+            : await ResolveExistingSiteConfigPathAsync(previousSiteId ?? site.Id, ct).ConfigureAwait(false);
+        await CapturePreSaveSnapshotIfExistingAsync(existingPath ?? sitePath, $"Update site '{site.Id}'", "site", site.Id, ct).ConfigureAwait(false);
         await AtomicJsonStore.WriteAtomicAsync(
             sitePath,
             site,
             KiteJsonContext.Default.SiteConfig,
             ct).ConfigureAwait(false);
+        await CleanupDuplicateSiteFilesAsync(site.Id, previousSiteId, sitePath, ct).ConfigureAwait(false);
         InvalidateCache();
     }
 
     public async ValueTask<bool> MutateSiteConfigAsync(string siteId, Action<SiteConfig> mutate, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(mutate);
-        string path = _layout.GetSiteConfigPath(siteId);
+        string path = await ResolveExistingSiteConfigPathAsync(siteId, ct).ConfigureAwait(false);
         var (site, _) = await AtomicJsonStore.ReadWithHashAsync(path, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
         if (site is null)
         {
@@ -651,8 +691,138 @@ public sealed class KiteManagementService
         }
 
         mutate(site);
-        await SaveSiteConfigAsync(site, ct).ConfigureAwait(false);
+        await SaveSiteConfigAsync(site, previousSiteId: siteId, ct).ConfigureAwait(false);
         return true;
+    }
+
+    private async ValueTask<string> ResolveExistingSiteConfigPathAsync(string siteId, CancellationToken ct)
+    {
+        string canonical = _layout.GetSiteConfigPath(siteId);
+        if (File.Exists(canonical) || !Directory.Exists(_layout.SitesConfigDirectory))
+        {
+            return canonical;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern))
+        {
+            if (!KiteHomeLayout.IsSiteConfigFile(file))
+            {
+                continue;
+            }
+
+            var (candidate, _) = await AtomicJsonStore.ReadWithHashAsync(file, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
+            if (candidate is not null && string.Equals(candidate.Id, siteId, StringComparison.OrdinalIgnoreCase))
+            {
+                return file;
+            }
+        }
+
+        return canonical;
+    }
+
+    private async ValueTask<string> ResolveExistingPoolConfigPathAsync(string poolId, CancellationToken ct)
+    {
+        string canonical = _layout.GetPoolConfigPath(poolId);
+        if (File.Exists(canonical) || !Directory.Exists(_layout.PoolsConfigDirectory))
+        {
+            return canonical;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern))
+        {
+            if (!KiteHomeLayout.IsPoolConfigFile(file))
+            {
+                continue;
+            }
+
+            var (candidate, _) = await AtomicJsonStore.ReadWithHashAsync(file, KiteJsonContext.Default.ApplicationPoolConfig, ct).ConfigureAwait(false);
+            if (candidate is not null && string.Equals(candidate.Id, poolId, StringComparison.OrdinalIgnoreCase))
+            {
+                return file;
+            }
+        }
+
+        return canonical;
+    }
+
+    private async ValueTask CleanupDuplicateSiteFilesAsync(
+        string currentSiteId,
+        string? previousSiteId,
+        string canonicalPath,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(_layout.SitesConfigDirectory))
+        {
+            return;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern).ToList())
+        {
+            if (!KiteHomeLayout.IsSiteConfigFile(file) ||
+                KiteHomeLayout.PathsEqual(file, canonicalPath))
+            {
+                continue;
+            }
+
+            var (candidate, _) = await AtomicJsonStore.ReadWithHashAsync(file, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
+            if (candidate is null)
+            {
+                continue;
+            }
+
+            bool matchesCurrent = string.Equals(candidate.Id, currentSiteId, StringComparison.OrdinalIgnoreCase);
+            bool matchesPrevious = !string.IsNullOrWhiteSpace(previousSiteId) &&
+                                   string.Equals(candidate.Id, previousSiteId, StringComparison.OrdinalIgnoreCase);
+            if (matchesCurrent || matchesPrevious)
+            {
+                try { File.Delete(file); } catch { }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(previousSiteId) &&
+            !string.Equals(previousSiteId, currentSiteId, StringComparison.OrdinalIgnoreCase))
+        {
+            string oldStatusPath = _layout.GetSiteStatusPath(previousSiteId);
+            if (File.Exists(oldStatusPath))
+            {
+                try { File.Delete(oldStatusPath); } catch { }
+            }
+        }
+    }
+
+    private async ValueTask CleanupDuplicatePoolFilesAsync(
+        string currentPoolId,
+        string? previousPoolId,
+        string canonicalPath,
+        CancellationToken ct)
+    {
+        if (!Directory.Exists(_layout.PoolsConfigDirectory))
+        {
+            return;
+        }
+
+        foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern).ToList())
+        {
+            if (!KiteHomeLayout.IsPoolConfigFile(file) ||
+                KiteHomeLayout.PathsEqual(file, canonicalPath))
+            {
+                continue;
+            }
+
+            var (candidate, _) = await AtomicJsonStore.ReadWithHashAsync(file, KiteJsonContext.Default.ApplicationPoolConfig, ct).ConfigureAwait(false);
+            if (candidate is null)
+            {
+                continue;
+            }
+
+            bool matchesCurrent = string.Equals(candidate.Id, currentPoolId, StringComparison.OrdinalIgnoreCase);
+            bool matchesPrevious = !string.IsNullOrWhiteSpace(previousPoolId) &&
+                                   string.Equals(candidate.Id, previousPoolId, StringComparison.OrdinalIgnoreCase);
+            if (matchesCurrent || matchesPrevious)
+            {
+                try { File.Delete(file); } catch { }
+            }
+        }
     }
 
     private async ValueTask CapturePreSaveSnapshotIfExistingAsync(
@@ -694,7 +864,7 @@ public sealed class KiteManagementService
         string stagingPhysicalPath,
         CancellationToken ct = default)
     {
-        string path = _layout.GetSiteConfigPath(siteId);
+        string path = await ResolveExistingSiteConfigPathAsync(siteId, ct).ConfigureAwait(false);
         var (site, _) = await AtomicJsonStore.ReadWithHashAsync(path, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
         if (site is null)
         {
@@ -711,7 +881,7 @@ public sealed class KiteManagementService
     /// </summary>
     public async ValueTask<SiteConfig?> SwapSiteSlotAsync(string siteId, CancellationToken ct = default)
     {
-        string path = _layout.GetSiteConfigPath(siteId);
+        string path = await ResolveExistingSiteConfigPathAsync(siteId, ct).ConfigureAwait(false);
         var (site, _) = await AtomicJsonStore.ReadWithHashAsync(path, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
         if (site is null || string.IsNullOrWhiteSpace(site.RootApplication.StagingPhysicalPath))
         {
@@ -902,7 +1072,7 @@ public sealed class KiteManagementService
 
     public async ValueTask<bool> SetSiteDesiredStateAsync(string siteId, DesiredResourceState state, CancellationToken ct = default)
     {
-        string path = _layout.GetSiteConfigPath(siteId);
+        string path = await ResolveExistingSiteConfigPathAsync(siteId, ct).ConfigureAwait(false);
         var (site, _) = await AtomicJsonStore.ReadWithHashAsync(path, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
         if (site is null)
         {
@@ -966,7 +1136,7 @@ public sealed class KiteManagementService
             return true;
         }
 
-        string sitePath = _layout.GetSiteConfigPath(siteId);
+        string sitePath = await ResolveExistingSiteConfigPathAsync(siteId, ct).ConfigureAwait(false);
         var (site, _) = await AtomicJsonStore.ReadWithHashAsync(
             sitePath,
             KiteJsonContext.Default.SiteConfig,
@@ -1008,7 +1178,7 @@ public sealed class KiteManagementService
 
     public async ValueTask<bool> SetSiteInheritanceAsync(string siteId, bool inheritFromServer, CancellationToken ct = default)
     {
-        string sitePath = _layout.GetSiteConfigPath(siteId);
+        string sitePath = await ResolveExistingSiteConfigPathAsync(siteId, ct).ConfigureAwait(false);
         var (site, _) = await AtomicJsonStore.ReadWithHashAsync(sitePath, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
         if (site is null)
         {
@@ -1031,6 +1201,12 @@ public sealed class KiteManagementService
 
     public async ValueTask<string> SaveRawConfigJsonAsync(string? siteId, string rawJson, CancellationToken ct = default)
     {
+        (_, string message) = await SaveRawConfigJsonDetailedAsync(siteId, rawJson, ct).ConfigureAwait(false);
+        return message;
+    }
+
+    public async ValueTask<(string? SavedSiteId, string Message)> SaveRawConfigJsonDetailedAsync(string? siteId, string rawJson, CancellationToken ct = default)
+    {
         if (string.IsNullOrWhiteSpace(siteId))
         {
             ServerConfig? parsed = JsonSerializer.Deserialize(rawJson, KiteJsonContext.Default.ServerConfig);
@@ -1039,7 +1215,7 @@ public sealed class KiteManagementService
                 throw new InvalidOperationException("Deserialized ServerConfig was null.");
             }
             await SaveServerConfigAsync(parsed, ct).ConfigureAwait(false);
-            return "Validated and saved raw JSON to config/server.json.";
+            return (null, "Validated and saved raw JSON to config/server.json.");
         }
 
         SiteConfig? parsedSite = JsonSerializer.Deserialize(rawJson, KiteJsonContext.Default.SiteConfig);
@@ -1051,15 +1227,19 @@ public sealed class KiteManagementService
         {
             parsedSite.Id = siteId;
         }
-        await SaveSiteConfigAsync(parsedSite, ct).ConfigureAwait(false);
-        return $"Validated and saved raw JSON to config/sites/{parsedSite.Id}.json.";
+        else
+        {
+            parsedSite.Id = parsedSite.Id.Trim();
+        }
+        await SaveSiteConfigAsync(parsedSite, previousSiteId: siteId, ct).ConfigureAwait(false);
+        return (parsedSite.Id, $"Validated and saved raw JSON to config/sites/{parsedSite.Id}{KiteHomeLayout.SiteConfigExtension}.");
     }
 
     public async ValueTask<long> FlushOutputCacheAsync(string? siteId, CancellationToken ct = default)
     {
         if (!string.IsNullOrWhiteSpace(siteId))
         {
-            string sitePath = _layout.GetSiteConfigPath(siteId);
+            string sitePath = await ResolveExistingSiteConfigPathAsync(siteId, ct).ConfigureAwait(false);
             var (site, _) = await AtomicJsonStore.ReadWithHashAsync(sitePath, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
             if (site is not null)
             {
@@ -1076,9 +1256,9 @@ public sealed class KiteManagementService
 
         if (Directory.Exists(_layout.SitesConfigDirectory))
         {
-            foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, "*.json"))
+            foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern))
             {
-                if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!KiteHomeLayout.IsSiteConfigFile(file)) continue;
                 var (s, _) = await AtomicJsonStore.ReadWithHashAsync(file, KiteJsonContext.Default.SiteConfig, ct).ConfigureAwait(false);
                 if (s is not null && s.Features.Caching.FlushGeneration < srv.Features.Caching.FlushGeneration)
                 {

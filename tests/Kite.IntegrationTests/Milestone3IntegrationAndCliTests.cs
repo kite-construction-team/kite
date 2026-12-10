@@ -210,7 +210,7 @@ public sealed class Milestone3IntegrationAndCliTests
                 doc.RootElement.GetProperty("properties").GetProperty("configVersion").GetProperty("const").GetString());
 
             // Modifying configVersion away from "1.0" must fail CLI validation with exit code 2.
-            string siteFile = Path.Combine(tempHome, "config", "sites", "default-site.json");
+            string siteFile = Path.Combine(tempHome, "config", "sites", "default-site.site.json");
             string badSiteJson = (await File.ReadAllTextAsync(siteFile)).Replace("\"configVersion\": \"1.0\"", "\"configVersion\": \"2.0\"");
             await File.WriteAllTextAsync(siteFile, badSiteJson);
 
@@ -219,6 +219,18 @@ public sealed class Milestone3IntegrationAndCliTests
             int badValCode = await KiteCliRunner.ExecuteAsync(["validate", "--home", tempHome], outWriter, errWriter);
             Assert.Equal(2, badValCode);
             Assert.Contains("Version Error", errWriter.ToString());
+
+            // Restore valid configVersion, then verify invalid filenames (missing .site.json / .pool.json) fail validation.
+            await File.WriteAllTextAsync(siteFile, badSiteJson.Replace("\"configVersion\": \"2.0\"", "\"configVersion\": \"1.0\""));
+            await File.WriteAllTextAsync(Path.Combine(tempHome, "config", "sites", "legacy.json"), "{}");
+            await File.WriteAllTextAsync(Path.Combine(tempHome, "config", "pools", "legacy.json"), "{}");
+
+            outWriter.GetStringBuilder().Clear();
+            errWriter.GetStringBuilder().Clear();
+            int badExtCode = await KiteCliRunner.ExecuteAsync(["validate", "--home", tempHome], outWriter, errWriter);
+            Assert.Equal(2, badExtCode);
+            Assert.Contains("must end with '.site.json'", errWriter.ToString());
+            Assert.Contains("must end with '.pool.json'", errWriter.ToString());
         }
         finally
         {
@@ -434,7 +446,10 @@ public sealed class Milestone3IntegrationAndCliTests
             using var statusErr = new StringWriter();
             int statusExit = await KiteCliRunner.ExecuteAsync(["status", "--home", tempHome], statusOut, statusErr);
             Assert.Equal(0, statusExit);
-            Assert.Contains("Status    : Stopped", statusOut.ToString());
+            string statusText = statusOut.ToString();
+            Assert.Contains("Status", statusText);
+            Assert.Contains("Stopped", statusText);
+            Assert.Contains(Path.GetFullPath(tempHome), statusText);
         }
         finally
         {
@@ -502,6 +517,141 @@ public sealed class Milestone3IntegrationAndCliTests
         {
             try { Directory.Delete(tempHome, true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task KiteSetupWizard_InteractiveSpectreFlow_ScaffoldsSiteAndPoolConfigs()
+    {
+        string tempHome = Path.Combine(Path.GetTempPath(), $"kite-wizard-test-{Guid.NewGuid():N}");
+        try
+        {
+            // 1. --help renders Spectre.Console command table cleanly, and non-interactive wizard fails gracefully
+            using var helpOut = new StringWriter();
+            using var helpErr = new StringWriter();
+            int helpExit = await KiteCliRunner.ExecuteAsync(["--help"], helpOut, helpErr);
+            Assert.Equal(0, helpExit);
+            Assert.Contains("wizard", helpOut.ToString());
+            Assert.Contains("route-test", helpOut.ToString());
+
+            using var nonInteractiveOut = new StringWriter();
+            using var nonInteractiveErr = new StringWriter();
+            int nonIntExit = await KiteCliRunner.ExecuteAsync(["wizard", "--home", tempHome], nonInteractiveOut, nonInteractiveErr);
+            Assert.Equal(1, nonIntExit);
+            Assert.Contains("Interactive wizard requires a TTY terminal", nonInteractiveOut.ToString());
+
+            // 2. Drive full interactive Spectre.Console wizard with simulated keystrokes:
+            // Mode: Enter (New Workspace & Site Setup)
+            // KITE_HOME: Enter (default tempHome)
+            // Site ID: "shop-api" + Enter
+            // Display name: Enter (default)
+            // Hosting mode: Enter (StaticOnly)
+            // Physical path: Enter (default)
+            // Primary HTTP port: "8091" + Enter
+            // Primary Host: "shop.localhost" + Enter
+            // Add another HTTP binding?: "y" + Enter -> port "8092" + Enter -> host "localhost" + Enter
+            // Add another HTTP binding?: "n" + Enter
+            // Enable HTTPS?: "n" + Enter
+            // Dedicated pool?: "n" + Enter
+            // Features MultiSelectionPrompt: Enter (accept defaults)
+            // Enable Headless Web Studio?: "n" + Enter
+            // Write configuration files?: "y" + Enter
+            var input = new SimulatedSpectreInput();
+            input.PushEnter();
+            input.PushEnter();
+            input.PushText("shop-api");
+            input.PushEnter();
+            input.PushEnter();
+            input.PushEnter();
+            input.PushText("8091");
+            input.PushText("shop.localhost");
+            input.PushText("y");
+            input.PushText("8092");
+            input.PushText("localhost");
+            input.PushText("n");
+            input.PushText("n");
+            input.PushText("n");
+            input.PushEnter();
+            input.PushText("n");
+            input.PushText("y");
+
+            using var wizardOut = new StringWriter();
+            using var wizardErr = new StringWriter();
+            Spectre.Console.IAnsiConsole baseConsole = Spectre.Console.AnsiConsole.Create(new Spectre.Console.AnsiConsoleSettings
+            {
+                Ansi = Spectre.Console.AnsiSupport.Yes,
+                ColorSystem = Spectre.Console.ColorSystemSupport.NoColors,
+                Interactive = Spectre.Console.InteractionSupport.Yes,
+                Out = new Spectre.Console.AnsiConsoleOutput(wizardOut)
+            });
+            baseConsole.Profile.Width = 200;
+            Spectre.Console.IAnsiConsole testConsole = new InteractiveTestConsole(baseConsole, input);
+
+            var layout = new KiteHomeLayout(tempHome);
+            int exitCode = await KiteSetupWizard.RunAsync(testConsole, layout, wizardOut, wizardErr);
+            Assert.Equal(0, exitCode);
+            string rendered = wizardOut.ToString();
+            Assert.Contains("Configuration Summary", rendered);
+            Assert.Contains("shop-api.site.json", rendered);
+            Assert.Contains("Workspace configured successfully", rendered);
+
+            string sitePath = layout.GetSiteConfigPath("shop-api");
+            Assert.True(File.Exists(sitePath), $"Expected wizard to create {sitePath}");
+            var (siteCfg, _) = await AtomicJsonStore.ReadWithHashAsync(sitePath, KiteJsonContext.Default.SiteConfig);
+            Assert.NotNull(siteCfg);
+            Assert.Equal("shop-api", siteCfg!.Id);
+            Assert.Equal(2, siteCfg.Bindings.Count);
+            Assert.Contains(siteCfg.Bindings, b => b.Port == 8091 && b.Host == "shop.localhost");
+            Assert.Contains(siteCfg.Bindings, b => b.Port == 8092 && b.Host == "localhost");
+        }
+        finally
+        {
+            try { Directory.Delete(tempHome, true); } catch { }
+        }
+    }
+
+    private sealed class InteractiveTestConsole(Spectre.Console.IAnsiConsole inner, Spectre.Console.IAnsiConsoleInput input)
+        : Spectre.Console.IAnsiConsole
+    {
+        public Spectre.Console.Profile Profile => inner.Profile;
+        public Spectre.Console.IAnsiConsoleCursor Cursor => inner.Cursor;
+        public Spectre.Console.IAnsiConsoleInput Input => input;
+        public Spectre.Console.IExclusivityMode ExclusivityMode => inner.ExclusivityMode;
+        public Spectre.Console.Rendering.RenderPipeline Pipeline => inner.Pipeline;
+        public void Clear(bool home) => inner.Clear(home);
+        public void Write(Spectre.Console.Rendering.IRenderable renderable) => inner.Write(renderable);
+        public void WriteAnsi(Action<Spectre.Console.AnsiWriter> action) => inner.WriteAnsi(action);
+    }
+
+    private sealed class SimulatedSpectreInput : Spectre.Console.IAnsiConsoleInput
+    {
+        private readonly Queue<ConsoleKeyInfo> _keys = new();
+
+        public void PushEnter() => _keys.Enqueue(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+
+        public void PushText(string text)
+        {
+            foreach (char c in text)
+            {
+                ConsoleKey key = char.ToUpperInvariant(c) switch
+                {
+                    >= 'A' and <= 'Z' => (ConsoleKey)char.ToUpperInvariant(c),
+                    >= '0' and <= '9' => (ConsoleKey)c,
+                    '-' => ConsoleKey.OemMinus,
+                    '.' => ConsoleKey.OemPeriod,
+                    _ => ConsoleKey.Spacebar
+                };
+                _keys.Enqueue(new ConsoleKeyInfo(c, key, char.IsUpper(c), false, false));
+            }
+            PushEnter();
+        }
+
+        public bool IsKeyAvailable() => _keys.Count > 0;
+
+        public ConsoleKeyInfo? ReadKey(bool intercept) =>
+            _keys.Count > 0 ? _keys.Dequeue() : new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+        public Task<ConsoleKeyInfo?> ReadKeyAsync(bool intercept, CancellationToken cancellationToken) =>
+            Task.FromResult(ReadKey(intercept));
     }
 
     private static async Task PostFormAsync(KiteInMemoryHost host, string path, string formUrlEncoded)

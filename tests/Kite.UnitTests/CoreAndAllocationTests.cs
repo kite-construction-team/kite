@@ -255,4 +255,95 @@ public sealed class CoreAndAllocationTests
             }
         }
     }
+
+    [Fact]
+    public void HostRouteTable_NormalizesConfiguredHostWithPortAndScheme()
+    {
+        var site = new SiteConfig
+        {
+            Id = "multi-host",
+            Name = "Multi Host",
+            DesiredState = DesiredResourceState.Started,
+            Bindings =
+            [
+                new SiteBindingConfig { Protocol = "http", IpAddress = "*", Port = 8081, Host = "localhost:8081" },
+                new SiteBindingConfig { Protocol = "http", IpAddress = "*", Port = 8081, Host = "http://alt.localhost:8081/" }
+            ]
+        };
+
+        var table = new HostRouteTable([site]);
+        Assert.Empty(table.BindingConflicts);
+        Assert.True(table.TryMatchNamedSite(8081, "localhost:8081".AsSpan(), out CompiledSiteRoute? r1));
+        Assert.Equal("multi-host", r1!.Site.Id);
+        Assert.True(table.TryMatchNamedSite(8081, "alt.localhost:8081".AsSpan(), out CompiledSiteRoute? r2));
+        Assert.Equal("multi-host", r2!.Site.Id);
+    }
+
+    [Fact]
+    public async Task FileSystemConfigMonitor_PrefersCanonicalFile_WhenDuplicateSiteIdFilesExist()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"kite-dup-site-{Guid.NewGuid():N}");
+        var layout = new KiteHomeLayout(tempRoot);
+
+        try
+        {
+            layout.EnsureDirectoriesCreated();
+            await AtomicJsonStore.WriteAtomicAsync(layout.ServerConfigPath, new ServerConfig(), KiteJsonContext.Default.ServerConfig);
+
+            var canonicalSite = new SiteConfig
+            {
+                Id = "app-site",
+                Name = "App Site (Updated)",
+                DesiredState = DesiredResourceState.Started,
+                Bindings =
+                [
+                    new SiteBindingConfig { Protocol = "http", IpAddress = "*", Port = 8081, Host = "localhost" },
+                    new SiteBindingConfig { Protocol = "http", IpAddress = "*", Port = 8082, Host = "localhost" }
+                ]
+            };
+
+            var staleLegacySite = new SiteConfig
+            {
+                Id = "app-site",
+                Name = "App Site (Stale)",
+                DesiredState = DesiredResourceState.Started,
+                Bindings =
+                [
+                    new SiteBindingConfig { Protocol = "http", IpAddress = "*", Port = 8081, Host = "localhost" }
+                ]
+            };
+
+            // Canonical file (.site.json) sorts BEFORE z-legacy.site.json alphabetically, yet canonical must still win!
+            // Also verify plain *.json files (without .site.json / .pool.json) are strictly ignored.
+            await AtomicJsonStore.WriteAtomicAsync(layout.GetSiteConfigPath("app-site"), canonicalSite, KiteJsonContext.Default.SiteConfig);
+            await AtomicJsonStore.WriteAtomicAsync(Path.Combine(layout.SitesConfigDirectory, "z-legacy.site.json"), staleLegacySite, KiteJsonContext.Default.SiteConfig);
+            await AtomicJsonStore.WriteAtomicAsync(
+                Path.Combine(layout.SitesConfigDirectory, "not-a-site-ext.json"),
+                new SiteConfig { Id = "ignored-site", Name = "Ignored Site" },
+                KiteJsonContext.Default.SiteConfig);
+            await AtomicJsonStore.WriteAtomicAsync(
+                Path.Combine(layout.PoolsConfigDirectory, "not-a-pool-ext.json"),
+                new ApplicationPoolConfig { Id = "ignored-pool", Name = "Ignored Pool" },
+                KiteJsonContext.Default.ApplicationPoolConfig);
+
+            Assert.EndsWith(".site.json", layout.GetSiteConfigPath("app-site"));
+            Assert.EndsWith(".pool.json", layout.GetPoolConfigPath("default-pool"));
+
+            await using var monitor = new FileSystemConfigMonitor(layout);
+            ConfigSnapshot snap = await monitor.InitializeAndStartAsync(seedDefaultsIfEmpty: false);
+
+            Assert.Single(snap.Sites);
+            Assert.Equal("App Site (Updated)", snap.Sites["app-site"].Name);
+            Assert.Equal(2, snap.Sites["app-site"].Bindings.Count);
+            Assert.DoesNotContain("ignored-site", snap.Sites.Keys);
+            Assert.DoesNotContain("ignored-pool", snap.Pools.Keys);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot))
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+    }
 }

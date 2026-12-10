@@ -52,7 +52,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.3.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.4.0";
     }
 
     public void SwitchWorkspace(string kiteHomePath)
@@ -648,7 +648,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                 existing.Recycling.ScheduledRestartUtcTime = string.IsNullOrWhiteSpace(scheduledTime) ? null : scheduledTime.Trim();
 
                 await _managementService.SavePoolConfigAsync(existing, ct).ConfigureAwait(false);
-                return ("pools", existing.Id, null, $"Saved Application Pool '{existing.Id}' to config/pools/{existing.Id}.json.");
+                return ("pools", existing.Id, null, $"Saved Application Pool '{existing.Id}' to config/pools/{existing.Id}.pool.json.");
             }
 
             case "/actions/site-command":
@@ -681,9 +681,12 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                 bool hasRoutingInspector = string.Equals(form.GetValueOrDefault("routingFieldsPresent"), "true", StringComparison.OrdinalIgnoreCase);
 
                 ManagementWorkspaceSnapshot snap = await _managementService.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
-                string cleanId = SanitizeIdentifier(id);
-                SiteConfig existing = snap.Sites
-                    .FirstOrDefault(s => string.Equals(s.Config.Id, cleanId, StringComparison.OrdinalIgnoreCase))?.Config
+                string trimmedId = id.Trim();
+                SiteConfig? existingMatch = snap.Sites
+                    .FirstOrDefault(s => string.Equals(s.Config.Id, trimmedId, StringComparison.OrdinalIgnoreCase))?.Config;
+                string cleanId = existingMatch?.Id ?? SanitizeIdentifier(trimmedId);
+                SiteConfig existing = existingMatch
+                    ?? snap.Sites.FirstOrDefault(s => string.Equals(s.Config.Id, cleanId, StringComparison.OrdinalIgnoreCase))?.Config
                     ?? new SiteConfig { Id = cleanId, Name = name };
 
                 if (!Enum.TryParse<WorkloadHostingMode>(hostingModeStr, ignoreCase: true, out WorkloadHostingMode parsedMode))
@@ -743,37 +746,80 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                     ? string.Equals(form.GetValueOrDefault("allowHttp3"), "true", StringComparison.OrdinalIgnoreCase)
                     : !form.TryGetValue("allowHttp3", out string? h3Val) || string.Equals(h3Val, "true", StringComparison.OrdinalIgnoreCase);
 
+                SiteBindingConfig? prevHttp = existing.Bindings.FirstOrDefault(b => string.Equals(b.Protocol, "http", StringComparison.OrdinalIgnoreCase));
+                SiteBindingConfig? prevHttps = existing.Bindings.FirstOrDefault(b => string.Equals(b.Protocol, "https", StringComparison.OrdinalIgnoreCase));
+                string normalizedPrimaryHost = HostRouteTable.NormalizeConfiguredHost(hostHeader);
+                string effectiveHttpHost = string.IsNullOrWhiteSpace(normalizedPrimaryHost) ? "*" : normalizedPrimaryHost;
+
                 var bindings = new List<SiteBindingConfig>
                 {
                     new()
                     {
                         Protocol = "http",
-                        IpAddress = "*",
+                        IpAddress = string.IsNullOrWhiteSpace(prevHttp?.IpAddress) ? "*" : prevHttp.IpAddress,
                         Port = Math.Clamp(httpPort, 1, 65535),
-                        Host = string.IsNullOrWhiteSpace(hostHeader) ? "*" : hostHeader.Trim()
+                        Host = effectiveHttpHost
                     }
                 };
 
                 if (httpsPort is > 0 and <= 65535)
                 {
-                    bindings.Add(new SiteBindingConfig
-                    {
-                        Protocol = "https",
-                        IpAddress = "*",
-                        Port = httpsPort.Value,
-                        Host = string.IsNullOrWhiteSpace(hostHeader) || hostHeader == "*" ? "localhost" : hostHeader.Trim(),
-                        Tls = new SiteTlsConfig
+                    SiteTlsConfig tls = prevHttps?.Tls is { } existingTls
+                        ? new SiteTlsConfig
+                        {
+                            CertificatePath = existingTls.CertificatePath,
+                            CertificatePassword = existingTls.CertificatePassword,
+                            UseSelfSignedDevelopmentCert = existingTls.UseSelfSignedDevelopmentCert,
+                            AllowHttp2 = existingTls.AllowHttp2,
+                            AllowHttp3 = allowHttp3,
+                            AllowTls12 = existingTls.AllowTls12,
+                            AllowTls13 = existingTls.AllowTls13
+                        }
+                        : new SiteTlsConfig
                         {
                             UseSelfSignedDevelopmentCert = true,
                             AllowHttp2 = true,
                             AllowHttp3 = allowHttp3
-                        }
+                        };
+
+                    bindings.Add(new SiteBindingConfig
+                    {
+                        Protocol = "https",
+                        IpAddress = string.IsNullOrWhiteSpace(prevHttps?.IpAddress) ? "*" : prevHttps.IpAddress,
+                        Port = httpsPort.Value,
+                        Host = effectiveHttpHost == "*" ? "localhost" : effectiveHttpHost,
+                        Tls = tls
                     });
+                }
+
+                List<SiteBindingConfig> existingExtras = GetExtraBindings(existing.Bindings);
+                if (string.Equals(form.GetValueOrDefault("extraBindingsPresent"), "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    string extraRaw = form.GetValueOrDefault("extraBindings", "");
+                    foreach (string line in extraRaw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (TryParseExtraBindingLine(line, Math.Clamp(httpPort, 1, 65535), allowHttp3, existingExtras, out SiteBindingConfig? parsedBinding) &&
+                            parsedBinding is not null &&
+                            !ContainsEquivalentBinding(bindings, parsedBinding))
+                        {
+                            bindings.Add(parsedBinding);
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (SiteBindingConfig extra in existingExtras)
+                    {
+                        if (!ContainsEquivalentBinding(bindings, extra))
+                        {
+                            bindings.Add(extra);
+                        }
+                    }
                 }
 
                 existing.Bindings = bindings;
                 await _managementService.SaveSiteConfigAsync(existing, ct).ConfigureAwait(false);
-                return ("sites", existing.Id, "bindings", $"Saved Site '{existing.Id}' ({existing.RootApplication.HostingMode}) to config/sites/{existing.Id}.json.");
+                return ("sites", existing.Id, "bindings", $"Saved Site '{existing.Id}' ({existing.RootApplication.HostingMode}) to config/sites/{existing.Id}.site.json.");
             }
 
             case "/actions/site-add-vdir":
@@ -2209,7 +2255,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                             <span class="font-headline-sm text-on-surface">Configured Sites Roster</span>
                             <span class="font-badge-label px-2 py-0.5 rounded bg-surface-container-high text-primary-container">{workspace.Sites.Count} Configured</span>
                         </div>
-                        <span class="font-label-code-sm text-on-surface-variant">Zero-Downtime Hot Reload via config/sites/*.json</span>
+                        <span class="font-label-code-sm text-on-surface-variant">Zero-Downtime Hot Reload via config/sites/*.site.json</span>
                     </div>
                     <div class="overflow-x-auto w-full">
                         <table class="w-full text-left select-text">
@@ -2258,7 +2304,8 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                 foreach (SiteBindingConfig b in s.Config.Bindings)
                 {
                     string badgeColor = string.Equals(b.Protocol, "https", StringComparison.OrdinalIgnoreCase) ? "text-primary-container" : "text-on-surface";
-                    sb.Append($"""<span class="px-1.5 py-0.5 rounded bg-surface-container font-label-code-sm {badgeColor}">{Enc(b.Protocol)}:{Enc(b.IpAddress)}:{b.Port}</span>""");
+                    string hostSuffix = !string.IsNullOrWhiteSpace(b.Host) && b.Host != "*" ? $" ({b.Host})" : "";
+                    sb.Append($"""<span class="px-1.5 py-0.5 rounded bg-surface-container font-label-code-sm {badgeColor}">{Enc(b.Protocol)}:{Enc(b.IpAddress)}:{b.Port}{Enc(hostSuffix)}</span>""");
                 }
 
                 sb.Append($"""
@@ -2319,6 +2366,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                 int httpPortVal = httpBinding?.Port ?? 80;
                 int? httpsPortVal = httpsBinding?.Port;
                 string hostHeaderVal = httpBinding?.Host ?? httpsBinding?.Host ?? "*";
+                string extraBindingsVal = FormatExtraBindingsText(sc.Bindings);
                 string activeCluster = sc.RootApplication.UpstreamClusterId ?? "";
                 string activeCanary = sc.RootApplication.CanaryClusterId ?? "";
 
@@ -2328,7 +2376,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                         <div class="px-space-md py-2 bg-surface-container flex flex-wrap items-center justify-between gap-2 border-b border-surface-variant">
                             <div class="flex flex-wrap items-center gap-space-sm">
                                 <span class="font-headline-sm text-primary">Site: {Enc(sc.Name)}</span>
-                                <span class="font-badge-label px-2 py-0.5 rounded bg-surface-container-high text-on-surface">config/sites/{Enc(sc.Id)}.json</span>
+                                <span class="font-badge-label px-2 py-0.5 rounded bg-surface-container-high text-on-surface">config/sites/{Enc(sc.Id)}.site.json</span>
                                 <span class="font-badge-label px-2 py-0.5 rounded bg-primary-container/15 text-primary-container">{sc.RootApplication.HostingMode}</span>
                                 <a href="/?scope=config&entity={Uri.EscapeDataString(sc.Id)}" class="px-2 py-0.5 rounded bg-surface-container-high text-secondary font-label-code-sm hover:underline">Site Feature Matrix →</a>
                                 <a href="/?scope=sites&entity={Uri.EscapeDataString(sc.Id)}&tab=logs" class="px-2 py-0.5 rounded bg-surface-container-high text-primary-container font-label-code-sm hover:underline">View W3C Access Logs →</a>
@@ -2387,6 +2435,11 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                                     <input type="checkbox" name="allowHttp3" value="true" {(allowH3 ? "checked" : "")} />
                                     Allow HTTP/3 (QUIC) on HTTPS Binding
                                 </label>
+                            </div>
+                            <div class="md:col-span-3">
+                                <input type="hidden" name="extraBindingsPresent" value="true" />
+                                <label class="text-on-surface-variant">Additional Bindings (optional, one per line: <span class="font-mono text-on-surface">http://app.localhost:80</span> or <span class="font-mono text-on-surface">http://localhost:8081</span>)</label>
+                                <textarea name="extraBindings" rows="2" placeholder="http://alt.localhost:80&#10;http://localhost:8081" class="obsidian-input mt-1 font-mono">{Enc(extraBindingsVal)}</textarea>
                             </div>
 
                             <div>
@@ -2712,7 +2765,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                             <input type="hidden" name="autoscaleFieldsPresent" value="true" />
                             <div class="flex items-center justify-between pb-1 border-b border-surface-variant">
                                 <span class="font-badge-label uppercase text-on-surface-variant">Pool Directives &amp; Autoscaling</span>
-                                <span class="font-label-code-sm text-secondary">config/pools/{Enc(pCfg.Id)}.json</span>
+                                <span class="font-label-code-sm text-secondary">config/pools/{Enc(pCfg.Id)}.pool.json</span>
                             </div>
                             <div class="grid grid-cols-2 gap-2 font-label-code-sm">
                                 <div>
@@ -3050,6 +3103,185 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
 
     private static string EncJs(string? value) =>
         (value ?? string.Empty).Replace("\\", "\\\\").Replace("'", "\\'");
+
+    private static List<SiteBindingConfig> GetExtraBindings(List<SiteBindingConfig> bindings)
+    {
+        var extras = new List<SiteBindingConfig>();
+        bool skippedHttp = false;
+        bool skippedHttps = false;
+        foreach (SiteBindingConfig b in bindings)
+        {
+            if (!skippedHttp && string.Equals(b.Protocol, "http", StringComparison.OrdinalIgnoreCase))
+            {
+                skippedHttp = true;
+                continue;
+            }
+            if (!skippedHttps && string.Equals(b.Protocol, "https", StringComparison.OrdinalIgnoreCase))
+            {
+                skippedHttps = true;
+                continue;
+            }
+            extras.Add(b);
+        }
+        return extras;
+    }
+
+    private static string FormatExtraBindingsText(List<SiteBindingConfig> bindings)
+    {
+        List<SiteBindingConfig> extras = GetExtraBindings(bindings);
+        if (extras.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var lines = new List<string>(extras.Count);
+        foreach (SiteBindingConfig b in extras)
+        {
+            string proto = string.IsNullOrWhiteSpace(b.Protocol) ? "http" : b.Protocol.ToLowerInvariant();
+            string ip = string.IsNullOrWhiteSpace(b.IpAddress) ? "*" : b.IpAddress.Trim();
+            string host = string.IsNullOrWhiteSpace(b.Host) ? "*" : b.Host.Trim();
+            if (ip != "*" && host != "*")
+            {
+                lines.Add($"{proto}://{ip}:{b.Port}/{host}");
+            }
+            else if (host != "*")
+            {
+                lines.Add($"{proto}://{host}:{b.Port}");
+            }
+            else
+            {
+                lines.Add($"{proto}://{ip}:{b.Port}");
+            }
+        }
+        return string.Join("\n", lines);
+    }
+
+    private static bool TryParseExtraBindingLine(
+        string rawLine,
+        int defaultHttpPort,
+        bool defaultAllowHttp3,
+        List<SiteBindingConfig> existingExtras,
+        out SiteBindingConfig? binding)
+    {
+        binding = null;
+        string line = rawLine.Trim();
+        if (string.IsNullOrEmpty(line) || line.StartsWith('#'))
+        {
+            return false;
+        }
+
+        string protocol = "http";
+        int schemeIdx = line.IndexOf("://", StringComparison.Ordinal);
+        if (schemeIdx > 0)
+        {
+            string parsedProto = line[..schemeIdx].Trim().ToLowerInvariant();
+            if (parsedProto is "http" or "https")
+            {
+                protocol = parsedProto;
+            }
+            line = line[(schemeIdx + 3)..].Trim();
+        }
+
+        string? explicitHostAfterSlash = null;
+        int slashIdx = line.IndexOf('/');
+        if (slashIdx >= 0)
+        {
+            string afterSlash = line[(slashIdx + 1)..].Trim();
+            if (!string.IsNullOrWhiteSpace(afterSlash))
+            {
+                explicitHostAfterSlash = HostRouteTable.NormalizeConfiguredHost(afterSlash);
+            }
+            line = line[..slashIdx].Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        string hostPart = line;
+        int port = protocol == "https" ? 443 : defaultHttpPort;
+        if (line[0] == '[')
+        {
+            int closeIdx = line.IndexOf(']');
+            if (closeIdx > 0)
+            {
+                hostPart = line[..(closeIdx + 1)];
+                if (closeIdx + 1 < line.Length && line[closeIdx + 1] == ':' &&
+                    int.TryParse(line[(closeIdx + 2)..], out int parsedV6Port))
+                {
+                    port = parsedV6Port;
+                }
+            }
+        }
+        else
+        {
+            int colonIdx = line.LastIndexOf(':');
+            if (colonIdx > 0 && int.TryParse(line[(colonIdx + 1)..], out int parsedPort))
+            {
+                hostPart = line[..colonIdx].Trim();
+                port = parsedPort;
+            }
+        }
+
+        port = Math.Clamp(port, 1, 65535);
+        string ipAddress = "*";
+        string host;
+        if (hostPart == "*")
+        {
+            host = string.IsNullOrWhiteSpace(explicitHostAfterSlash) ? "*" : explicitHostAfterSlash;
+        }
+        else if (IPAddress.TryParse(hostPart.Trim('[', ']'), out IPAddress? parsedIp))
+        {
+            ipAddress = parsedIp.ToString();
+            host = string.IsNullOrWhiteSpace(explicitHostAfterSlash) ? "*" : explicitHostAfterSlash;
+        }
+        else
+        {
+            string normalizedHost = HostRouteTable.NormalizeConfiguredHost(hostPart);
+            host = string.IsNullOrWhiteSpace(normalizedHost) ? "*" : normalizedHost;
+        }
+
+        SiteTlsConfig? tls = null;
+        if (protocol == "https")
+        {
+            SiteBindingConfig? prev = existingExtras.FirstOrDefault(e =>
+                string.Equals(e.Protocol, "https", StringComparison.OrdinalIgnoreCase) &&
+                e.Port == port &&
+                string.Equals(e.Host, host, StringComparison.OrdinalIgnoreCase));
+            tls = prev?.Tls ?? new SiteTlsConfig
+            {
+                UseSelfSignedDevelopmentCert = true,
+                AllowHttp2 = true,
+                AllowHttp3 = defaultAllowHttp3
+            };
+        }
+
+        binding = new SiteBindingConfig
+        {
+            Protocol = protocol,
+            IpAddress = ipAddress,
+            Port = port,
+            Host = host,
+            Tls = tls
+        };
+        return true;
+    }
+
+    private static bool ContainsEquivalentBinding(List<SiteBindingConfig> list, SiteBindingConfig candidate)
+    {
+        foreach (SiteBindingConfig existing in list)
+        {
+            if (string.Equals(existing.Protocol, candidate.Protocol, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(existing.IpAddress, candidate.IpAddress, StringComparison.OrdinalIgnoreCase) &&
+                existing.Port == candidate.Port &&
+                string.Equals(existing.Host, candidate.Host, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     private static string SanitizeIdentifier(string raw)
     {

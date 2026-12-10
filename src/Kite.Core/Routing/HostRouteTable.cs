@@ -58,7 +58,8 @@ public sealed class HostRouteTable
                     Features = compiledFeatures
                 };
 
-                bool isWildcardHost = string.IsNullOrWhiteSpace(binding.Host) || binding.Host == "*";
+                string normalizedHost = NormalizeConfiguredHost(binding.Host);
+                bool isWildcardHost = normalizedHost.Length == 0 || normalizedHost == "*";
                 if (isWildcardHost)
                 {
                     if (builder.WildcardRoute is not null)
@@ -73,11 +74,10 @@ public sealed class HostRouteTable
                 }
                 else
                 {
-                    string hostKey = binding.Host.Trim();
-                    if (!builder.NamedHosts.TryAdd(hostKey, compiled))
+                    if (!builder.NamedHosts.TryAdd(normalizedHost, compiled))
                     {
                         _bindingConflicts.Add(
-                            $"Port {binding.Port} host '{hostKey}' conflict between site '{builder.NamedHosts[hostKey].Site.Id}' and '{site.Id}'.");
+                            $"Port {binding.Port} host '{normalizedHost}' conflict between site '{builder.NamedHosts[normalizedHost].Site.Id}' and '{site.Id}'.");
                     }
                 }
 
@@ -86,7 +86,7 @@ public sealed class HostRouteTable
                     defaultTls ??= compiled;
                     if (!isWildcardHost)
                     {
-                        sniMap.TryAdd(binding.Host.Trim(), compiled);
+                        sniMap.TryAdd(normalizedHost, compiled);
                     }
                 }
             }
@@ -171,6 +171,30 @@ public sealed class HostRouteTable
 
         route = _defaultTlsRoute;
         return route is not null;
+    }
+
+    public static string NormalizeConfiguredHost(string? rawHost)
+    {
+        if (string.IsNullOrWhiteSpace(rawHost))
+        {
+            return string.Empty;
+        }
+
+        ReadOnlySpan<char> span = rawHost.AsSpan().Trim();
+        int schemeIdx = span.IndexOf("://", StringComparison.Ordinal);
+        if (schemeIdx >= 0)
+        {
+            span = span[(schemeIdx + 3)..];
+        }
+
+        int slashIdx = span.IndexOf('/');
+        if (slashIdx >= 0)
+        {
+            span = span[..slashIdx];
+        }
+
+        span = ExtractHostWithoutPort(span);
+        return span.IsEmpty ? string.Empty : span.ToString();
     }
 
     public static ReadOnlySpan<char> ExtractHostWithoutPort(ReadOnlySpan<char> rawHost)

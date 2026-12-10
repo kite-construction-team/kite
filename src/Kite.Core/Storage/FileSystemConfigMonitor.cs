@@ -65,8 +65,23 @@ public sealed class KiteHomeLayout
     public string LogStoreStatusPath => Path.Combine(StateDirectory, "logstore.json");
     public string ServerLockPath => Path.Combine(StateDirectory, "server.lock");
 
-    public string GetPoolConfigPath(string poolId) => Path.Combine(PoolsConfigDirectory, $"{SanitizeFileName(poolId)}.json");
-    public string GetSiteConfigPath(string siteId) => Path.Combine(SitesConfigDirectory, $"{SanitizeFileName(siteId)}.json");
+    public const string PoolConfigExtension = ".pool.json";
+    public const string SiteConfigExtension = ".site.json";
+    public const string PoolConfigSearchPattern = "*.pool.json";
+    public const string SiteConfigSearchPattern = "*.site.json";
+
+    public string GetPoolConfigPath(string poolId) => Path.Combine(PoolsConfigDirectory, $"{SanitizeFileName(poolId)}{PoolConfigExtension}");
+    public string GetSiteConfigPath(string siteId) => Path.Combine(SitesConfigDirectory, $"{SanitizeFileName(siteId)}{SiteConfigExtension}");
+
+    public static bool IsPoolConfigFile(string filePath) =>
+        !string.IsNullOrWhiteSpace(filePath) &&
+        !filePath.Contains(".tmp.", StringComparison.OrdinalIgnoreCase) &&
+        filePath.EndsWith(PoolConfigExtension, StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsSiteConfigFile(string filePath) =>
+        !string.IsNullOrWhiteSpace(filePath) &&
+        !filePath.Contains(".tmp.", StringComparison.OrdinalIgnoreCase) &&
+        filePath.EndsWith(SiteConfigExtension, StringComparison.OrdinalIgnoreCase);
     public string GetPoolStatusPath(string poolId) => Path.Combine(PoolsStateDirectory, $"{SanitizeFileName(poolId)}.status.json");
     public string GetSiteStatusPath(string siteId) => Path.Combine(SitesStateDirectory, $"{SanitizeFileName(siteId)}.status.json");
     public string GetSiteLogDirectory(string siteId) => Path.Combine(SitesLogsDirectory, SanitizeFileName(siteId));
@@ -103,6 +118,41 @@ public sealed class KiteHomeLayout
                 span[i] = Array.IndexOf(state.invalid, c) >= 0 ? '_' : c;
             }
         });
+    }
+
+    public static bool PathsEqual(string pathA, string pathB)
+    {
+        StringComparison cmp = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        return string.Equals(Path.GetFullPath(pathA), Path.GetFullPath(pathB), cmp);
+    }
+
+    /// <summary>
+    /// Deterministically picks the winning config file when multiple <c>*.json</c> files
+    /// declare the same resource <c>id</c>: the canonical <c>&lt;id&gt;.json</c> path always wins,
+    /// followed by the newest last-write timestamp.
+    /// </summary>
+    public static bool ShouldPreferConfigFile(
+        string existingPath,
+        DateTime existingLastWriteUtc,
+        string candidatePath,
+        DateTime candidateLastWriteUtc,
+        string canonicalPath)
+    {
+        bool existingIsCanonical = PathsEqual(existingPath, canonicalPath);
+        bool candidateIsCanonical = PathsEqual(candidatePath, canonicalPath);
+        if (candidateIsCanonical != existingIsCanonical)
+        {
+            return candidateIsCanonical;
+        }
+
+        if (candidateLastWriteUtc != existingLastWriteUtc)
+        {
+            return candidateLastWriteUtc > existingLastWriteUtc;
+        }
+
+        return string.Compare(candidatePath, existingPath, StringComparison.OrdinalIgnoreCase) > 0;
     }
 
     /// <summary>
@@ -402,13 +452,14 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                 }
             }
 
-            // 2. Pool configs
+            // 2. Pool configs (*.pool.json only)
             var pools = new Dictionary<string, ApplicationPoolConfig>(StringComparer.OrdinalIgnoreCase);
+            var poolSources = new Dictionary<string, (string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
             if (Directory.Exists(_layout.PoolsConfigDirectory))
             {
-                foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, "*.json"))
+                foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern))
                 {
-                    if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
+                    if (!KiteHomeLayout.IsPoolConfigFile(file))
                     {
                         continue;
                     }
@@ -422,7 +473,15 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                     if (pool is not null && hash is not null &&
                         KiteConfigVersion.IsSupported(pool.ConfigVersion))
                     {
-                        pools[pool.Id] = pool;
+                        DateTime writeUtc = File.GetLastWriteTimeUtc(file);
+                        string canonicalPath = _layout.GetPoolConfigPath(pool.Id);
+                        if (!poolSources.TryGetValue(pool.Id, out var prevPool) ||
+                            KiteHomeLayout.ShouldPreferConfigFile(prevPool.FilePath, prevPool.LastWriteUtc, file, writeUtc, canonicalPath))
+                        {
+                            pools[pool.Id] = pool;
+                            poolSources[pool.Id] = (file, writeUtc);
+                        }
+
                         if (!_fileHashes.TryGetValue(file, out string? oldHash) || oldHash != hash)
                         {
                             _fileHashes[file] = hash;
@@ -432,13 +491,14 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                 }
             }
 
-            // 3. Site configs
+            // 3. Site configs (*.site.json only)
             var sites = new Dictionary<string, SiteConfig>(StringComparer.OrdinalIgnoreCase);
+            var siteSources = new Dictionary<string, (string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
             if (Directory.Exists(_layout.SitesConfigDirectory))
             {
-                foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, "*.json"))
+                foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern))
                 {
-                    if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
+                    if (!KiteHomeLayout.IsSiteConfigFile(file))
                     {
                         continue;
                     }
@@ -452,7 +512,15 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                     if (site is not null && hash is not null &&
                         KiteConfigVersion.IsSupported(site.ConfigVersion))
                     {
-                        sites[site.Id] = site;
+                        DateTime writeUtc = File.GetLastWriteTimeUtc(file);
+                        string canonicalPath = _layout.GetSiteConfigPath(site.Id);
+                        if (!siteSources.TryGetValue(site.Id, out var prevSite) ||
+                            KiteHomeLayout.ShouldPreferConfigFile(prevSite.FilePath, prevSite.LastWriteUtc, file, writeUtc, canonicalPath))
+                        {
+                            sites[site.Id] = site;
+                            siteSources[site.Id] = (file, writeUtc);
+                        }
+
                         if (!_fileHashes.TryGetValue(file, out string? oldHash) || oldHash != hash)
                         {
                             _fileHashes[file] = hash;
@@ -516,7 +584,7 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                 cancellationToken).ConfigureAwait(false);
         }
 
-        if (!Directory.EnumerateFiles(_layout.PoolsConfigDirectory, "*.json").Any())
+        if (!Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern).Any())
         {
             var defaultPool = new ApplicationPoolConfig
             {
@@ -539,7 +607,7 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                 cancellationToken).ConfigureAwait(false);
         }
 
-        if (!Directory.EnumerateFiles(_layout.SitesConfigDirectory, "*.json").Any())
+        if (!Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern).Any())
         {
             string defaultStaticRoot = Path.Combine(_layout.RootDirectory, "wwwroot", "default-site");
             Directory.CreateDirectory(defaultStaticRoot);

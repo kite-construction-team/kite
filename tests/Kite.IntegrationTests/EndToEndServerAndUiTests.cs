@@ -255,7 +255,7 @@ public sealed class EndToEndServerAndUiTests
             using InMemoryUiResponse idlePage = await uiHost.SendAsync("/?scope=server");
             Assert.Equal(200, idlePage.StatusCode);
             string idleHtml = await idlePage.ReadBodyAsStringAsync();
-            Assert.Contains("Kite Manager Studio v1.3.0", idleHtml);
+            Assert.Contains("Kite Manager Studio v1.4.0", idleHtml);
             Assert.DoesNotContain("Kite Manager Studio v10.0", idleHtml);
             Assert.DoesNotContain("M0,26 Q20,28 40,18 T80,20 T120,10 T160,8", idleHtml);
             Assert.Contains("id=\"spark-line\"", idleHtml);
@@ -326,6 +326,153 @@ public sealed class EndToEndServerAndUiTests
         ctx.Request.Path = path;
         ctx.Response.Body = new MemoryStream();
         return ctx;
+    }
+
+    [Fact]
+    public async Task AdminUi_AddingSecondLocalhostBinding_DoesNotDuplicateSite_AndServesBothBindingsLive()
+    {
+        string tempHome = Path.Combine(Path.GetTempPath(), $"kite-multibind-e2e-{Guid.NewGuid():N}");
+        var layout = new KiteHomeLayout(tempHome);
+
+        static int AllocateFreePort()
+        {
+            using var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            l.Start();
+            return ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+        }
+
+        int port1 = AllocateFreePort();
+        int port2 = AllocateFreePort();
+        int port3 = AllocateFreePort();
+
+        try
+        {
+            layout.EnsureDirectoriesCreated();
+            string siteRoot = Path.Combine(tempHome, "wwwroot", "demo-site");
+            Directory.CreateDirectory(siteRoot);
+            await File.WriteAllTextAsync(Path.Combine(siteRoot, "index.html"), "<h1>Multi-Binding Live OK</h1>");
+
+            await AtomicJsonStore.WriteAtomicAsync(layout.ServerConfigPath, new ServerConfig
+            {
+                ServerName = "MultiBind-Test",
+                Mesh = new MeshConfig { Mode = MeshMode.Disabled },
+                Observability = new ObservabilityConfig { LogStore = new LogStoreConfig { Enabled = false } }
+            }, KiteJsonContext.Default.ServerConfig);
+
+            await AtomicJsonStore.WriteAtomicAsync(layout.GetPoolConfigPath("default-pool"), new ApplicationPoolConfig
+            {
+                Id = "default-pool",
+                Name = "Default Pool",
+                DesiredState = DesiredResourceState.Started,
+                ProcessModel = new PoolProcessModelConfig { WorkerCount = 0 }
+            }, KiteJsonContext.Default.ApplicationPoolConfig);
+
+            // Seed site under a non-canonical .site.json filename that sorts AFTER demo-site.site.json
+            // (plus a non-.site.json file that must be ignored completely).
+            var initialSite = new SiteConfig
+            {
+                Id = "demo-site",
+                Name = "Demo Local Site",
+                DesiredState = DesiredResourceState.Started,
+                Bindings =
+                [
+                    new SiteBindingConfig { Protocol = "http", IpAddress = "127.0.0.1", Port = port1, Host = "localhost" }
+                ],
+                RootApplication = new SiteApplicationConfig
+                {
+                    Path = "/",
+                    PoolId = "default-pool",
+                    PhysicalPath = siteRoot,
+                    HostingMode = WorkloadHostingMode.StaticOnly
+                }
+            };
+            string nonCanonicalPath = Path.Combine(layout.SitesConfigDirectory, "z-custom-site.site.json");
+            await AtomicJsonStore.WriteAtomicAsync(nonCanonicalPath, initialSite, KiteJsonContext.Default.SiteConfig);
+            await AtomicJsonStore.WriteAtomicAsync(
+                Path.Combine(layout.SitesConfigDirectory, "ignored-without-suffix.json"),
+                new SiteConfig { Id = "ignored-site", Name = "Ignored Site", DesiredState = DesiredResourceState.Started },
+                KiteJsonContext.Default.SiteConfig);
+
+            await using var engine = new KiteServerEngine(layout, enableKestrelListeners: true, meshModeOverride: MeshMode.Disabled);
+            await engine.StartAsync(seedDefaultsIfEmpty: false);
+
+            await using var uiHost = new KiteInMemoryHost(layout);
+            await uiHost.StartAsync(seedDefaults: false);
+
+            // 1. Edit site via Admin UI Raw JSON editor to add a second localhost binding (and a host:port alias)
+            initialSite.Bindings.Add(new SiteBindingConfig
+            {
+                Protocol = "http",
+                IpAddress = "127.0.0.1",
+                Port = port2,
+                Host = $"localhost:{port2}"
+            });
+            initialSite.Bindings.Add(new SiteBindingConfig
+            {
+                Protocol = "http",
+                IpAddress = "127.0.0.1",
+                Port = port1,
+                Host = "alt.localhost"
+            });
+
+            string updatedJson = System.Text.Json.JsonSerializer.Serialize(initialSite, KiteJsonContext.Default.SiteConfig);
+            string rawForm = $"targetSiteId=demo-site&rawJson={Uri.EscapeDataString(updatedJson)}";
+            using var rawStream = new MemoryStream(Encoding.UTF8.GetBytes(rawForm));
+            using InMemoryUiResponse rawResp = await uiHost.SendAsync("POST", "/actions/raw-config-save", rawStream, "application/x-www-form-urlencoded");
+            Assert.Equal(200, rawResp.StatusCode);
+
+            // Non-canonical stale .site.json file must be cleaned up -> exactly 1 *.site.json file on disk, zero UI duplicates
+            string[] siteFiles = Directory.GetFiles(layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern);
+            Assert.Single(siteFiles);
+            Assert.Equal("demo-site.site.json", Path.GetFileName(siteFiles[0]), StringComparer.OrdinalIgnoreCase);
+
+            var snap = await uiHost.ManagementService.GetWorkspaceSnapshotAsync();
+            Assert.Single(snap.Sites);
+            Assert.Equal("demo-site", snap.Sites[0].Config.Id);
+            Assert.Equal(3, snap.Sites[0].Config.Bindings.Count);
+
+            // Wait for hot-reload & Kestrel listener rebind
+            await engine.ConfigMonitor.ReloadIfChangedAsync();
+
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+
+            async Task<string> FetchWithHostAsync(int port, string hostHeader)
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/");
+                req.Headers.Host = hostHeader;
+                using HttpResponseMessage resp = await http.SendAsync(req);
+                Assert.Equal(System.Net.HttpStatusCode.OK, resp.StatusCode);
+                return await resp.Content.ReadAsStringAsync();
+            }
+
+            Assert.Contains("Multi-Binding Live OK", await FetchWithHostAsync(port1, $"localhost:{port1}"));
+            Assert.Contains("Multi-Binding Live OK", await FetchWithHostAsync(port2, $"localhost:{port2}"));
+            Assert.Contains("Multi-Binding Live OK", await FetchWithHostAsync(port1, $"alt.localhost:{port1}"));
+
+            // 2. Saving via the Sites tab form with extraBindings preserves existing & adds a 3rd port live
+            string extraLines = $"http://127.0.0.1:{port2}/localhost\nhttp://127.0.0.1:{port1}/alt.localhost\nhttp://127.0.0.1:{port3}/third.localhost";
+            string siteForm =
+                $"id=demo-site&name=Demo+Local+Site&poolId=default-pool&physicalPath={Uri.EscapeDataString(siteRoot)}" +
+                $"&hostingMode=StaticOnly&hostHeader=localhost&httpPort={port1}&routingFieldsPresent=true" +
+                $"&extraBindingsPresent=true&extraBindings={Uri.EscapeDataString(extraLines)}";
+            using var siteFormStream = new MemoryStream(Encoding.UTF8.GetBytes(siteForm));
+            using InMemoryUiResponse siteSaveResp = await uiHost.SendAsync("POST", "/actions/site-save", siteFormStream, "application/x-www-form-urlencoded");
+            Assert.Equal(200, siteSaveResp.StatusCode);
+            string siteSaveHtml = await siteSaveResp.ReadBodyAsStringAsync();
+            Assert.Contains("1 Configured", siteSaveHtml);
+
+            await engine.ConfigMonitor.ReloadIfChangedAsync();
+            Assert.Contains("Multi-Binding Live OK", await FetchWithHostAsync(port3, $"third.localhost:{port3}"));
+            Assert.Contains("Multi-Binding Live OK", await FetchWithHostAsync(port2, $"localhost:{port2}"));
+            Assert.Contains("Multi-Binding Live OK", await FetchWithHostAsync(port1, $"localhost:{port1}"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempHome))
+            {
+                try { Directory.Delete(tempHome, recursive: true); } catch { }
+            }
+        }
     }
 
     private static string ReadBody(HttpContext ctx) =>

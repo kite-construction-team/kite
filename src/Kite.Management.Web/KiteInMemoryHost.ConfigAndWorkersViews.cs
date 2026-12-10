@@ -619,8 +619,8 @@ public sealed partial class KiteInMemoryHost
                 string rawJson = form.GetValueOrDefault("rawJson", "");
                 try
                 {
-                    string msg = await _managementService.SaveRawConfigJsonAsync(targetSiteId, rawJson, ct).ConfigureAwait(false);
-                    return (returnScope, targetSiteId, returnTab, msg);
+                    var (savedSiteId, msg) = await _managementService.SaveRawConfigJsonDetailedAsync(targetSiteId, rawJson, ct).ConfigureAwait(false);
+                    return (returnScope, savedSiteId ?? targetSiteId, returnTab, msg);
                 }
                 catch (Exception ex)
                 {
@@ -727,7 +727,7 @@ public sealed partial class KiteInMemoryHost
             : srvCfg.Features;
 
         string inspectorFileLabel = isSiteContext
-            ? $"config/sites/{selectedSite!.Config.Id}.json"
+            ? $"config/sites/{selectedSite!.Config.Id}.site.json"
             : "config/server.json";
         string rawJson = isSiteContext
             ? JsonSerializer.Serialize(selectedSite!.Config, KiteJsonContext.Default.SiteConfig)

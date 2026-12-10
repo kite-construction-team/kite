@@ -14,12 +14,14 @@ using Kite.Server.LogStore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Hosting.WindowsServices;
+using Spectre.Console;
 
 namespace Kite.Cli;
 
 /// <summary>
-/// Entry logic for the <c>kite</c> CLI tool (<c>run</c>, <c>validate</c>, <c>reload</c>,
-/// <c>route-test</c>, <c>certs status</c>, <c>logs</c>, and <c>schema</c>).
+/// Entry logic for the <c>kite</c> CLI tool (<c>wizard</c>, <c>init</c>, <c>run</c>, <c>validate</c>,
+/// <c>reload</c>, <c>route-test</c>, <c>certs status</c>, <c>logs</c>, <c>service</c>, and <c>schema</c>),
+/// powered by <c>Spectre.Console</c> tables, panels, trees, charts, and interactive prompts.
 /// </summary>
 public static class KiteCliRunner
 {
@@ -29,16 +31,19 @@ public static class KiteCliRunner
         TextWriter error,
         CancellationToken ct = default)
     {
+        IAnsiConsole outConsole = KiteConsole.Create(output, isErrorStream: false);
+        IAnsiConsole errConsole = KiteConsole.Create(error, isErrorStream: true);
+
         if (args.Length == 0 || args[0] is "-h" or "--help" or "help")
         {
-            PrintUsage(output);
+            PrintUsage(outConsole);
             return 0;
         }
 
         string command = args[0].Trim().ToLowerInvariant();
         if (command is "--version" or "-v" or "version")
         {
-            return await PrintVersionAsync(output).ConfigureAwait(false);
+            return PrintVersion(outConsole, output);
         }
 
         string? homeArg = ReadOption(args, "--home");
@@ -48,76 +53,79 @@ public static class KiteCliRunner
 
         switch (command)
         {
+            case "wizard":
+                return await KiteSetupWizard.RunAsync(outConsole, layout, output, error, ct).ConfigureAwait(false);
+
             case "run":
-                return await RunServerAsync(args, layout, output, ct).ConfigureAwait(false);
+                return await RunServerAsync(args, layout, outConsole, ct).ConfigureAwait(false);
 
             case "start":
-                return await StartDaemonAsync(layout, output, error, ct).ConfigureAwait(false);
+                return await StartDaemonAsync(layout, outConsole, errConsole, ct).ConfigureAwait(false);
 
             case "stop":
-                return await StopDaemonAsync(layout, output, ct).ConfigureAwait(false);
+                return await StopDaemonAsync(layout, outConsole, ct).ConfigureAwait(false);
 
             case "status":
-                return await StatusAsync(layout, output, ct).ConfigureAwait(false);
+                return await StatusAsync(layout, outConsole, ct).ConfigureAwait(false);
 
             case "paths":
             case "info":
-                return await PrintPathsAsync(layout, output).ConfigureAwait(false);
+                return PrintPaths(layout, outConsole);
 
             case "validate":
-                return await ValidateConfigAsync(layout, output, error, ct).ConfigureAwait(false);
+                return await ValidateConfigAsync(layout, outConsole, errConsole, ct).ConfigureAwait(false);
 
             case "reload":
-                return await ReloadConfigAsync(layout, output, ct).ConfigureAwait(false);
+                return await ReloadConfigAsync(layout, outConsole, ct).ConfigureAwait(false);
 
             case "route-test":
-                return await RouteTestAsync(args, layout, output, error, ct).ConfigureAwait(false);
+                return await RouteTestAsync(args, layout, outConsole, errConsole, ct).ConfigureAwait(false);
 
             case "certs":
-                return await CertsStatusAsync(args, layout, output, error, ct).ConfigureAwait(false);
+                return await CertsStatusAsync(args, layout, outConsole, errConsole, ct).ConfigureAwait(false);
 
             case "logs":
-                return await TailLogsAsync(args, layout, output, ct).ConfigureAwait(false);
+                return await TailLogsAsync(args, layout, outConsole, output, ct).ConfigureAwait(false);
 
             case "logstore":
-                return await RunLogStoreDaemonAsync(args, layout, output, ct).ConfigureAwait(false);
+                return await RunLogStoreDaemonAsync(args, layout, outConsole, ct).ConfigureAwait(false);
 
             case "admin":
-                return await RunStandaloneAdminAsync(args, layout, output, ct).ConfigureAwait(false);
+                return await RunStandaloneAdminAsync(args, layout, outConsole, ct).ConfigureAwait(false);
 
             case "service":
                 return await KiteServiceManager.ExecuteAsync(args[1..], layout, output, error, ct).ConfigureAwait(false);
 
             case "schema":
-                return await ExportSchemaAsync(args, output, error, ct).ConfigureAwait(false);
+                return await ExportSchemaAsync(args, outConsole, output, errConsole, ct).ConfigureAwait(false);
 
             case "history":
-                return await HistoryListAsync(layout, output, ct).ConfigureAwait(false);
+                return await HistoryListAsync(layout, outConsole, ct).ConfigureAwait(false);
 
             case "rollback":
-                return await HistoryRollbackAsync(args, layout, output, error, ct).ConfigureAwait(false);
+                return await HistoryRollbackAsync(args, layout, outConsole, errConsole, ct).ConfigureAwait(false);
 
             case "deploy":
-                return await DeployBlueGreenAsync(args, layout, output, error, ct).ConfigureAwait(false);
+                return await DeployBlueGreenAsync(args, layout, outConsole, errConsole, ct).ConfigureAwait(false);
 
             case "import":
-                return await ImportLegacyCliAsync(args, layout, output, error, ct).ConfigureAwait(false);
+                return await ImportLegacyCliAsync(args, layout, outConsole, errConsole, ct).ConfigureAwait(false);
 
             case "init":
-                return await InitWorkspaceAsync(args, output, ct).ConfigureAwait(false);
+                return await InitWorkspaceAsync(args, outConsole, output, error, ct).ConfigureAwait(false);
 
             case "ps":
             case "instances":
-                return await ListInstancesAsync(output, ct).ConfigureAwait(false);
+                return await ListInstancesAsync(outConsole, ct).ConfigureAwait(false);
 
             default:
-                await error.WriteLineAsync($"Unknown command '{args[0]}'.").ConfigureAwait(false);
-                PrintUsage(output);
+                KiteConsole.WriteError(errConsole, $"Unknown command '{args[0]}'.");
+                PrintUsage(outConsole);
                 return 1;
         }
     }
 
-    private static async Task<int> RunServerAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> RunServerAsync(string[] args, KiteHomeLayout layout, IAnsiConsole console, CancellationToken ct)
     {
         MeshMode? meshOverride = ReadOption(args, "--mesh")?.Trim().ToLowerInvariant() switch
         {
@@ -143,7 +151,7 @@ public static class KiteCliRunner
             await host.StartAsync(ct).ConfigureAwait(false);
             try
             {
-                await RunServerCoreAsync(args, layout, meshOverride, output, () => lifetime.StopApplication(), linkedCts.Token).ConfigureAwait(false);
+                await RunServerCoreAsync(args, layout, meshOverride, console, () => lifetime.StopApplication(), linkedCts.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -153,7 +161,7 @@ public static class KiteCliRunner
         }
 
         using var localCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        await RunServerCoreAsync(args, layout, meshOverride, output, () => localCts.Cancel(), localCts.Token).ConfigureAwait(false);
+        await RunServerCoreAsync(args, layout, meshOverride, console, () => localCts.Cancel(), localCts.Token).ConfigureAwait(false);
         return 0;
     }
 
@@ -161,7 +169,7 @@ public static class KiteCliRunner
         string[] args,
         KiteHomeLayout layout,
         MeshMode? meshOverride,
-        TextWriter output,
+        IAnsiConsole console,
         Action requestShutdown,
         CancellationToken ct)
     {
@@ -175,23 +183,32 @@ public static class KiteCliRunner
         {
             adminHost = new HeadlessAdminHost(layout, adminOpts);
             await adminHost.StartAsync(ct).ConfigureAwait(false);
-            await output.WriteLineAsync($"Kite Headless Admin listening on {adminHost.ListenSummary} (cookieSession={(adminOpts.EnableSessionCookie ? "HttpOnly" : "off")})").ConfigureAwait(false);
         }
 
         SystemdNotifier.NotifyReady();
 
         string domainsLabel = engine.MeshHostedDomains.Count > 0 ? string.Join(", ", engine.MeshHostedDomains) : "*";
-        await output.WriteLineAsync($"Kite.Server running (id={engine.InstanceId}, role={engine.MeshRole}, home={layout.RootDirectory}, hosts=[{domainsLabel}]).").ConfigureAwait(false);
+        Table summary = KiteConsole.CreateKeyValueTable("Runtime", "Active Value");
+        summary.AddRow("[bold]Instance ID[/]", $"[cyan1]{KiteConsole.Esc(engine.InstanceId)}[/]");
+        summary.AddRow("[bold]Mesh Role[/]", $"[deepskyblue1]{engine.MeshRole}[/]");
+        summary.AddRow("[bold]KITE_HOME[/]", KiteConsole.Esc(layout.RootDirectory));
+        summary.AddRow("[bold]Hosted Domains[/]", $"[springgreen2]{KiteConsole.Esc(domainsLabel)}[/]");
+        if (adminHost is not null && adminOpts is not null)
+        {
+            summary.AddRow("[bold]Headless Admin[/]", $"[bold cyan1]{KiteConsole.Esc(adminHost.ListenSummary)}[/] [grey](cookieSession={(adminOpts.EnableSessionCookie ? "HttpOnly" : "off")})[/]");
+        }
         if (engine.ActivePortRemaps.Count > 0)
         {
             string remapSummary = string.Join(", ", engine.ActivePortRemaps.OrderBy(static kv => kv.Key).Select(static kv => $"{kv.Key}->{kv.Value}"));
-            await output.WriteLineAsync($"  Port fallback active ({remapSummary}) because privileged port(s) were in use or blocked by OS permissions.").ConfigureAwait(false);
+            summary.AddRow("[bold gold1]Port Fallback[/]", $"[yellow]{KiteConsole.Esc(remapSummary)}[/] [grey](privileged port busy/blocked)[/]");
         }
         if (engine.MeshRole == InstanceRole.MeshPeer && !string.IsNullOrWhiteSpace(engine.MeshDirectHttpUrl))
         {
-            await output.WriteLineAsync($"  Joined local edge mesh as peer on {engine.MeshDirectHttpUrl} (routed by leader on front-door ports).").ConfigureAwait(false);
+            summary.AddRow("[bold]Mesh Peer URL[/]", $"[cyan1]{KiteConsole.Esc(engine.MeshDirectHttpUrl)}[/] [grey](routed by leader)[/]");
         }
-        await output.WriteLineAsync("Press Ctrl+C or SIGTERM to drain and exit.").ConfigureAwait(false);
+
+        KiteConsole.WritePanel(console, $"Kite.Server v{GetVersionString()} Online", summary, KiteConsole.BrandSuccess);
+        console.MarkupLine("[grey]Press Ctrl+C or SIGTERM to drain and exit.[/]");
 
         try
         {
@@ -237,14 +254,19 @@ public static class KiteCliRunner
         };
     }
 
-    private static async Task<int> RunStandaloneAdminAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> RunStandaloneAdminAsync(string[] args, KiteHomeLayout layout, IAnsiConsole console, CancellationToken ct)
     {
         ConfigSnapshot snap = await LoadSnapshotOnceAsync(layout, ct).ConfigureAwait(false);
         HeadlessAdminOptions opts = ResolveHeadlessAdminOptions(args, snap.Server.AdminUi, forceEnable: true)!;
         await using var adminHost = new HeadlessAdminHost(layout, opts);
         await adminHost.StartAsync(ct).ConfigureAwait(false);
-        await output.WriteLineAsync($"Kite Headless Admin Studio listening on {adminHost.ListenSummary} (home={layout.RootDirectory}, cookieSession={(opts.EnableSessionCookie ? "HttpOnly" : "off")}).").ConfigureAwait(false);
-        await output.WriteLineAsync("Press Ctrl+C or SIGTERM to stop.").ConfigureAwait(false);
+
+        Table tbl = KiteConsole.CreateKeyValueTable("Setting", "Value");
+        tbl.AddRow("[bold]Listening[/]", $"[bold springgreen2]{KiteConsole.Esc(adminHost.ListenSummary)}[/]");
+        tbl.AddRow("[bold]KITE_HOME[/]", KiteConsole.Esc(layout.RootDirectory));
+        tbl.AddRow("[bold]Cookie Session[/]", opts.EnableSessionCookie ? "[springgreen2]HttpOnly (HMAC-SHA256)[/]" : "[grey]Off[/]");
+        KiteConsole.WritePanel(console, "Kite Headless Admin Studio", tbl, KiteConsole.BrandPrimary);
+        console.MarkupLine("[grey]Press Ctrl+C or SIGTERM to stop.[/]");
 
         try
         {
@@ -265,7 +287,7 @@ public static class KiteCliRunner
         return monitor.CurrentSnapshot;
     }
 
-    private static async Task<int> ValidateConfigAsync(KiteHomeLayout layout, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> ValidateConfigAsync(KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
     {
         var versionErrors = new List<string>();
         await ValidateJsonVersionOnDiskAsync(layout.ServerConfigPath, "config/server.json", versionErrors, ct).ConfigureAwait(false);
@@ -273,36 +295,70 @@ public static class KiteCliRunner
         {
             foreach (string file in Directory.EnumerateFiles(layout.PoolsConfigDirectory, "*.json"))
             {
-                await ValidateJsonVersionOnDiskAsync(file, $"config/pools/{Path.GetFileName(file)}", versionErrors, ct).ConfigureAwait(false);
+                if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string fileName = Path.GetFileName(file);
+                if (!KiteHomeLayout.IsPoolConfigFile(file))
+                {
+                    versionErrors.Add($"config/pools/{fileName}: pool config files must end with '{KiteHomeLayout.PoolConfigExtension}'.");
+                    continue;
+                }
+                await ValidateJsonVersionOnDiskAsync(file, $"config/pools/{fileName}", versionErrors, ct).ConfigureAwait(false);
             }
         }
         if (Directory.Exists(layout.SitesConfigDirectory))
         {
             foreach (string file in Directory.EnumerateFiles(layout.SitesConfigDirectory, "*.json"))
             {
-                await ValidateJsonVersionOnDiskAsync(file, $"config/sites/{Path.GetFileName(file)}", versionErrors, ct).ConfigureAwait(false);
+                if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                string fileName = Path.GetFileName(file);
+                if (!KiteHomeLayout.IsSiteConfigFile(file))
+                {
+                    versionErrors.Add($"config/sites/{fileName}: site config files must end with '{KiteHomeLayout.SiteConfigExtension}'.");
+                    continue;
+                }
+                await ValidateJsonVersionOnDiskAsync(file, $"config/sites/{fileName}", versionErrors, ct).ConfigureAwait(false);
             }
         }
 
         ConfigSnapshot snapshot = await LoadSnapshotOnceAsync(layout, ct).ConfigureAwait(false);
         var table = new HostRouteTable(snapshot.Sites.Values, snapshot.Server);
 
-        await output.WriteLineAsync($"Validated server='{snapshot.Server.ServerName}', configVersion={KiteConfigVersion.Current}, pools={snapshot.Pools.Count}, sites={snapshot.Sites.Count}, upstreams={snapshot.Server.Upstreams.Count}.").ConfigureAwait(false);
+        Table summary = KiteConsole.CreateTable("Server", "Config Version", "Pools", "Sites", "Upstreams");
+        summary.AddRow(
+            $"[bold deepskyblue1]{KiteConsole.Esc(snapshot.Server.ServerName)}[/]",
+            $"[cyan1]{KiteConfigVersion.Current}[/]",
+            snapshot.Pools.Count.ToString(),
+            snapshot.Sites.Count.ToString(),
+            snapshot.Server.Upstreams.Count.ToString());
+        outConsole.Write(summary);
 
         if (versionErrors.Count > 0 || table.BindingConflicts.Count > 0)
         {
+            Table errTable = KiteConsole.CreateTable("Severity", "Diagnostic");
+            errTable.BorderColor(KiteConsole.BrandError);
             foreach (string err in versionErrors)
             {
-                await error.WriteLineAsync($"Version Error: {err}").ConfigureAwait(false);
+                errTable.AddRow("[bold red1]Version Error[/]", KiteConsole.Esc(err));
             }
             foreach (string conflict in table.BindingConflicts)
             {
-                await error.WriteLineAsync($"Conflict: {conflict}").ConfigureAwait(false);
+                errTable.AddRow("[bold gold1]Conflict[/]", KiteConsole.Esc(conflict));
             }
+            errConsole.Write(errTable);
             return 2;
         }
 
-        await output.WriteLineAsync($"Configuration is VALID (0 conflicts) [configVersion={KiteConfigVersion.Current}].").ConfigureAwait(false);
+        KiteConsole.WritePanel(
+            outConsole,
+            "Validation Passed",
+            $"[bold springgreen2]✓[/] Configuration is VALID (0 conflicts) [grey][[{KiteConsole.Esc($"configVersion={KiteConfigVersion.Current}")}]][/]",
+            KiteConsole.BrandSuccess);
         return 0;
     }
 
@@ -316,17 +372,17 @@ public static class KiteCliRunner
         try
         {
             await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using System.Text.Json.JsonDocument doc = await System.Text.Json.JsonDocument.ParseAsync(fs, new System.Text.Json.JsonDocumentOptions
+            using JsonDocument doc = await JsonDocument.ParseAsync(fs, new JsonDocumentOptions
             {
                 AllowTrailingCommas = true,
-                CommentHandling = System.Text.Json.JsonCommentHandling.Skip
+                CommentHandling = JsonCommentHandling.Skip
             }, ct).ConfigureAwait(false);
 
-            if (!doc.RootElement.TryGetProperty("configVersion", out System.Text.Json.JsonElement verEl) ||
-                verEl.ValueKind != System.Text.Json.JsonValueKind.String ||
+            if (!doc.RootElement.TryGetProperty("configVersion", out JsonElement verEl) ||
+                verEl.ValueKind != JsonValueKind.String ||
                 !KiteConfigVersion.IsSupported(verEl.GetString()))
             {
-                string actual = verEl.ValueKind == System.Text.Json.JsonValueKind.Undefined
+                string actual = verEl.ValueKind == JsonValueKind.Undefined
                     ? "<missing>"
                     : verEl.ToString();
                 errors.Add($"{label}: expected 'configVersion': \"{KiteConfigVersion.Current}\", found '{actual}'.");
@@ -338,7 +394,7 @@ public static class KiteCliRunner
         }
     }
 
-    private static async Task<int> ReloadConfigAsync(KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> ReloadConfigAsync(KiteHomeLayout layout, IAnsiConsole console, CancellationToken ct)
     {
         layout.EnsureDirectoriesCreated();
         if (!File.Exists(layout.ServerConfigPath))
@@ -351,16 +407,16 @@ public static class KiteCliRunner
             await AtomicJsonStore.WriteAtomicAsync(layout.ServerConfigPath, srv ?? new ServerConfig(), KiteJsonContext.Default.ServerConfig, ct).ConfigureAwait(false);
         }
 
-        await output.WriteLineAsync($"Triggered atomic reload stamp on {layout.ServerConfigPath}.").ConfigureAwait(false);
+        KiteConsole.WriteSuccess(console, $"Triggered atomic reload stamp on {layout.ServerConfigPath}.");
         return 0;
     }
 
-    private static async Task<int> RouteTestAsync(string[] args, KiteHomeLayout layout, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> RouteTestAsync(string[] args, KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
     {
         string? rawUrl = args.Skip(1).FirstOrDefault(a => !a.StartsWith('-'));
         if (string.IsNullOrWhiteSpace(rawUrl) || !Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri? uri))
         {
-            await error.WriteLineAsync("Usage: kite route-test <absolute-url> [--home <path>]").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, "Usage: kite route-test <absolute-url> [--home <path>]");
             return 1;
         }
 
@@ -370,7 +426,7 @@ public static class KiteCliRunner
         int port = uri.Port;
         if (!table.TryMatchSite(port, uri.Host.AsSpan(), out CompiledSiteRoute? siteRoute) || siteRoute is null)
         {
-            await error.WriteLineAsync($"NO MATCH for {uri.Scheme}://{uri.Host}:{port}{uri.AbsolutePath}").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, $"NO MATCH for {uri.Scheme}://{uri.Host}:{port}{uri.AbsolutePath}");
             return 1;
         }
 
@@ -379,54 +435,85 @@ public static class KiteCliRunner
         string subPath = routeMatch.GetSubPath(uri.AbsolutePath.AsSpan()).ToString();
         SiteFeaturesConfig eff = siteRoute.Features.EffectiveConfig;
 
-        await output.WriteLineAsync($"Matched Site      : {siteRoute.Site.Id} ({siteRoute.Site.Name})").ConfigureAwait(false);
-        await output.WriteLineAsync($"Hosting Mode      : {matchedApp.HostingMode}").ConfigureAwait(false);
-        await output.WriteLineAsync($"SubPath           : {subPath}").ConfigureAwait(false);
-        await output.WriteLineAsync($"Upstream/Pool     : {(string.IsNullOrWhiteSpace(matchedApp.UpstreamClusterId) ? matchedApp.PoolId : $"cluster:{matchedApp.UpstreamClusterId}")}").ConfigureAwait(false);
-        await output.WriteLineAsync($"Rate Limiting     : {(eff.RateLimiting.Enabled ? $"{eff.RateLimiting.Algorithm} ({eff.RateLimiting.PermitLimit}/{eff.RateLimiting.WindowSeconds}s)" : "Off")}").ConfigureAwait(false);
-        await output.WriteLineAsync($"Edge WAF / SPA    : WAF={(eff.EdgeWaf.Enabled ? "On" : "Off")}, SPA={(eff.SpaFallback.Enabled ? eff.SpaFallback.FallbackDocument : "Off")}").ConfigureAwait(false);
+        Table tbl = KiteConsole.CreateKeyValueTable("Stage", "Resolved Target");
+        tbl.AddRow("[bold]Matched Site[/]", $"[bold springgreen2]{KiteConsole.Esc(siteRoute.Site.Id)}[/] [grey]({KiteConsole.Esc(siteRoute.Site.Name)})[/]");
+        tbl.AddRow("[bold]Matched Binding[/]", $"[cyan1]{KiteConsole.Esc(siteRoute.Binding.ToDisplayEndpoint())}[/]");
+        tbl.AddRow("[bold]Hosting Mode[/]", $"[deepskyblue1]{matchedApp.HostingMode}[/]");
+        tbl.AddRow("[bold]SubPath[/]", KiteConsole.Esc(subPath));
+        tbl.AddRow("[bold]Upstream / Pool[/]", KiteConsole.Esc(string.IsNullOrWhiteSpace(matchedApp.UpstreamClusterId) ? matchedApp.PoolId : $"cluster:{matchedApp.UpstreamClusterId}"));
+        tbl.AddRow("[bold]Rate Limiting[/]", eff.RateLimiting.Enabled
+            ? $"[gold1]{eff.RateLimiting.Algorithm} ({eff.RateLimiting.PermitLimit}/{eff.RateLimiting.WindowSeconds}s)[/]"
+            : "[grey]Off[/]");
+        tbl.AddRow("[bold]Edge WAF / SPA[/]", $"WAF={(eff.EdgeWaf.Enabled ? "[springgreen2]On[/]" : "[grey]Off[/]")}, SPA={(eff.SpaFallback.Enabled ? KiteConsole.Esc(eff.SpaFallback.FallbackDocument) : "[grey]Off[/]")}");
+
+        KiteConsole.WritePanel(outConsole, $"Route Match: {uri}", tbl, KiteConsole.BrandAccent);
         return 0;
     }
 
-    private static async Task<int> CertsStatusAsync(string[] args, KiteHomeLayout layout, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> CertsStatusAsync(string[] args, KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
     {
         if (args.Length > 1 && !args[1].Equals("status", StringComparison.OrdinalIgnoreCase) && !args[1].StartsWith('-'))
         {
-            await error.WriteLineAsync("Usage: kite certs status [--home <path>]").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, "Usage: kite certs status [--home <path>]");
             return 1;
         }
 
         var svc = new KiteManagementService(layout);
         ManagementWorkspaceSnapshot snap = await svc.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
-        await output.WriteLineAsync($"Certificate Store: {layout.CertsConfigDirectory}").ConfigureAwait(false);
+
+        KiteConsole.WriteBanner(outConsole, "TLS & Certificate Status", $"Certificate Store: {layout.CertsConfigDirectory}");
 
         if (Directory.Exists(layout.CertsConfigDirectory))
         {
-            foreach (string pfx in Directory.EnumerateFiles(layout.CertsConfigDirectory, "*.pfx"))
+            string[] pfxFiles = Directory.GetFiles(layout.CertsConfigDirectory, "*.pfx");
+            if (pfxFiles.Length > 0)
             {
-                try
+                Table certTable = KiteConsole.CreateTable("PFX File", "Subject", "Expires (UTC)", "Thumbprint");
+                foreach (string pfx in pfxFiles)
                 {
-                    using X509Certificate2 cert = X509CertificateLoader.LoadPkcs12FromFile(pfx, "");
-                    await output.WriteLineAsync($"- {Path.GetFileName(pfx)} | Subject={cert.Subject} | Expires={cert.NotAfter.ToUniversalTime():yyyy-MM-dd} | Thumbprint={cert.Thumbprint}").ConfigureAwait(false);
+                    try
+                    {
+                        using X509Certificate2 cert = X509CertificateLoader.LoadPkcs12FromFile(pfx, "");
+                        DateTime expUtc = cert.NotAfter.ToUniversalTime();
+                        string expColor = expUtc < DateTime.UtcNow ? "red1" : (expUtc < DateTime.UtcNow.AddDays(30) ? "gold1" : "springgreen2");
+                        certTable.AddRow(
+                            $"[cyan1]{KiteConsole.Esc(Path.GetFileName(pfx))}[/]",
+                            KiteConsole.Esc(cert.Subject),
+                            $"[{expColor}]{expUtc:yyyy-MM-dd}[/]",
+                            $"[grey]{KiteConsole.Esc(cert.Thumbprint)}[/]");
+                    }
+                    catch (Exception ex)
+                    {
+                        certTable.AddRow(
+                            $"[cyan1]{KiteConsole.Esc(Path.GetFileName(pfx))}[/]",
+                            $"[red]Error reading cert: {KiteConsole.Esc(ex.Message)}[/]",
+                            "[grey]-[/]",
+                            "[grey]-[/]");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    await output.WriteLineAsync($"- {Path.GetFileName(pfx)} | Error reading cert: {ex.Message}").ConfigureAwait(false);
-                }
+                outConsole.Write(certTable);
             }
         }
 
+        Table policyTable = KiteConsole.CreateTable("Site ID", "ACME Policy", "mTLS Mode");
         foreach (SiteCompositeView site in snap.Sites)
         {
             var acme = site.Config.Features.TlsPolicy.Acme;
             var mtls = site.Config.Features.TlsPolicy.Mtls;
-            await output.WriteLineAsync($"Site '{site.Config.Id}': ACME={(acme.Enabled ? $"On ({acme.ChallengeType}, domains={string.Join(',', acme.Domains)})" : "Off")}, mTLS={mtls.ClientCertificateMode}").ConfigureAwait(false);
+            string acmeCell = acme.Enabled
+                ? $"[springgreen2]On[/] [grey]({acme.ChallengeType}, {KiteConsole.Esc(string.Join(',', acme.Domains))})[/]"
+                : "[grey]Off[/]";
+            policyTable.AddRow(
+                $"[bold deepskyblue1]{KiteConsole.Esc(site.Config.Id)}[/]",
+                acmeCell,
+                mtls.ClientCertificateMode == MtlsClientCertificateMode.None ? "[grey]None[/]" : $"[gold1]{mtls.ClientCertificateMode}[/]");
         }
+        outConsole.Write(policyTable);
 
         return 0;
     }
 
-    private static async Task<int> RunLogStoreDaemonAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> RunLogStoreDaemonAsync(string[] args, KiteHomeLayout layout, IAnsiConsole console, CancellationToken ct)
     {
         layout.EnsureDirectoriesCreated();
         string? portStr = ReadOption(args, "--port");
@@ -447,16 +534,19 @@ public static class KiteCliRunner
         await service.StartAsync(ct).ConfigureAwait(false);
 
         LogStoreEndpointDescriptor? d = service.EndpointDescriptor;
-        await output.WriteLineAsync($"Kite Log Store running (KITE_HOME={layout.RootDirectory})").ConfigureAwait(false);
-        await output.WriteLineAsync($"  HTTP Query/API : {d?.HttpUrl}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  NDJSON Ingest  : {d?.IngestUrl}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  OTLP/HTTP Logs : {d?.OtlpLogsUrl}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  SSE Live Tail  : {d?.TailUrl}").ConfigureAwait(false);
+        Table tbl = KiteConsole.CreateKeyValueTable("Endpoint", "URL / Path");
+        tbl.AddRow("[bold]KITE_HOME[/]", KiteConsole.Esc(layout.RootDirectory));
+        tbl.AddRow("[bold]HTTP Query / API[/]", $"[cyan1]{KiteConsole.Esc(d?.HttpUrl)}[/]");
+        tbl.AddRow("[bold]NDJSON Ingest[/]", $"[springgreen2]{KiteConsole.Esc(d?.IngestUrl)}[/]");
+        tbl.AddRow("[bold]OTLP/HTTP Logs[/]", $"[deepskyblue1]{KiteConsole.Esc(d?.OtlpLogsUrl)}[/]");
+        tbl.AddRow("[bold]SSE Live Tail[/]", $"[cyan1]{KiteConsole.Esc(d?.TailUrl)}[/]");
         if (!string.IsNullOrWhiteSpace(d?.UnixSocketPath))
         {
-            await output.WriteLineAsync($"  Unix Socket    : {d.UnixSocketPath}").ConfigureAwait(false);
+            tbl.AddRow("[bold]Unix Socket[/]", KiteConsole.Esc(d.UnixSocketPath));
         }
-        await output.WriteLineAsync("Press Ctrl+C or SIGTERM to flush segments and exit.").ConfigureAwait(false);
+
+        KiteConsole.WritePanel(console, "Kite Log Store Running", tbl, KiteConsole.BrandPrimary);
+        console.MarkupLine("[grey]Press Ctrl+C or SIGTERM to flush segments and exit.[/]");
 
         try
         {
@@ -469,7 +559,7 @@ public static class KiteCliRunner
         return 0;
     }
 
-    private static async Task<int> TailLogsAsync(string[] args, KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> TailLogsAsync(string[] args, KiteHomeLayout layout, IAnsiConsole outConsole, TextWriter rawOutput, CancellationToken ct)
     {
         bool showStats = args.Any(a => a.Equals("--stats", StringComparison.OrdinalIgnoreCase));
         bool jsonOutput = args.Any(a => a.Equals("--json", StringComparison.OrdinalIgnoreCase));
@@ -504,18 +594,35 @@ public static class KiteCliRunner
             LogStoreStats stats = await client.GetStatsAsync(ct).ConfigureAwait(false);
             if (jsonOutput)
             {
-                await output.WriteLineAsync(JsonSerializer.Serialize(stats, LogStoreJsonContext.Default.LogStoreStats)).ConfigureAwait(false);
+                await rawOutput.WriteLineAsync(JsonSerializer.Serialize(stats, LogStoreJsonContext.Default.LogStoreStats)).ConfigureAwait(false);
             }
             else
             {
-                await output.WriteLineAsync($"Kite Log Store ({layout.LogStoreDirectory})").ConfigureAwait(false);
-                await output.WriteLineAsync($"  Service Endpoint : {stats.EndpointHttpUrl ?? "(offline — direct disk mode)"}").ConfigureAwait(false);
-                await output.WriteLineAsync($"  Total Records    : {stats.TotalRecords:N0} (hot={stats.ActiveHotRecords}, dropped={stats.DroppedRecords}, latestSeq={stats.LatestSeq})").ConfigureAwait(false);
-                await output.WriteLineAsync($"  Footprint        : {stats.CompressedBytes:N0} B compressed / {stats.RawBytes:N0} B raw ({stats.CompressionRatio:F2}x ratio)").ConfigureAwait(false);
-                await output.WriteLineAsync($"  Segments/Blocks  : {stats.SegmentCount} segments ({stats.SealedSegmentCount} sealed), {stats.BlockCount} blocks").ConfigureAwait(false);
-                foreach (AppLogCount app in stats.PerAppCounts)
+                Table tbl = KiteConsole.CreateKeyValueTable("Metric", "Value");
+                tbl.AddRow("[bold]Store Directory[/]", KiteConsole.Esc(layout.LogStoreDirectory));
+                tbl.AddRow("[bold]Service Endpoint[/]", stats.EndpointHttpUrl is not null
+                    ? $"[springgreen2]{KiteConsole.Esc(stats.EndpointHttpUrl)}[/]"
+                    : "[grey](offline — direct disk mode)[/]");
+                tbl.AddRow("[bold]Total Records[/]", $"[bold cyan1]{stats.TotalRecords:N0}[/] [grey](hot={stats.ActiveHotRecords}, dropped={stats.DroppedRecords}, latestSeq={stats.LatestSeq})[/]");
+                tbl.AddRow("[bold]Disk Footprint[/]", $"{stats.CompressedBytes:N0} B compressed / {stats.RawBytes:N0} B raw ([springgreen2]{stats.CompressionRatio:F2}x[/] ratio)");
+                tbl.AddRow("[bold]Segments / Blocks[/]", $"{stats.SegmentCount} segments ({stats.SealedSegmentCount} sealed), {stats.BlockCount} blocks");
+                KiteConsole.WritePanel(outConsole, "Kite Log Store Telemetry", tbl, KiteConsole.BrandPrimary);
+
+                if (stats.PerAppCounts.Count > 0)
                 {
-                    await output.WriteLineAsync($"  App '{app.App}': {app.TotalCount:N0} records ({app.ErrorCount:N0} err/fatal)").ConfigureAwait(false);
+                    var chart = new BarChart()
+                        .Width(64)
+                        .Label("[bold cyan1]Records per Application[/]");
+                    Color[] palette = [Color.DeepSkyBlue1, Color.SpringGreen2, Color.Cyan1, Color.Gold1, Color.MediumPurple2];
+                    int idx = 0;
+                    foreach (AppLogCount app in stats.PerAppCounts)
+                    {
+                        string label = app.ErrorCount > 0
+                            ? $"{app.App} ({app.ErrorCount:N0} err)"
+                            : app.App;
+                        chart.AddItem(label, app.TotalCount, palette[idx++ % palette.Length]);
+                    }
+                    outConsole.Write(chart);
                 }
             }
             return 0;
@@ -539,7 +646,7 @@ public static class KiteCliRunner
         {
             await client.StreamTailAsync(filter, maxLines, async rec =>
             {
-                await WriteFormattedLogRecordAsync(output, rec, jsonOutput).ConfigureAwait(false);
+                await WriteFormattedLogRecordAsync(outConsole, rawOutput, rec, jsonOutput).ConfigureAwait(false);
             }, ct).ConfigureAwait(false);
             return 0;
         }
@@ -547,15 +654,13 @@ public static class KiteCliRunner
         LogQueryResponse resp = await client.QueryAsync(filter, ct).ConfigureAwait(false);
         if (resp.Records.Count > 0)
         {
-            // Print chronological oldest -> newest for comfortable terminal reading
             for (int i = resp.Records.Count - 1; i >= 0; i--)
             {
-                await WriteFormattedLogRecordAsync(output, resp.Records[i], jsonOutput).ConfigureAwait(false);
+                await WriteFormattedLogRecordAsync(outConsole, rawOutput, resp.Records[i], jsonOutput).ConfigureAwait(false);
             }
             return 0;
         }
 
-        // Preserve legacy W3C access log fallback when no structured filters are set and indexed store has no entries yet
         bool hasStructuredFilters = appFilter is null && poolFilter is null && workerFilter is null &&
                                     streamKind is null && minLevel is null && queryText is null &&
                                     traceId is null && fromUtc is null;
@@ -567,39 +672,42 @@ public static class KiteCliRunner
             IReadOnlyList<string> lines = await svc.ReadRecentSiteLogsAsync(targetSite, maxLines, ct).ConfigureAwait(false);
             foreach (string line in lines)
             {
-                await output.WriteLineAsync(line).ConfigureAwait(false);
+                await rawOutput.WriteLineAsync(line).ConfigureAwait(false);
             }
         }
 
         return 0;
     }
 
-    private static ValueTask WriteFormattedLogRecordAsync(TextWriter output, LogRecordView rec, bool jsonOutput)
+    private static ValueTask WriteFormattedLogRecordAsync(IAnsiConsole outConsole, TextWriter rawOutput, LogRecordView rec, bool jsonOutput)
     {
         if (jsonOutput)
         {
-            return new ValueTask(output.WriteLineAsync(JsonSerializer.Serialize(rec, LogStoreJsonContext.Default.LogRecordView)));
+            return new ValueTask(rawOutput.WriteLineAsync(JsonSerializer.Serialize(rec, LogStoreJsonContext.Default.LogRecordView)));
         }
 
-        string lvlTag = rec.Level switch
+        (string lvlTag, string lvlStyle) = rec.Level switch
         {
-            KiteLogLevel.Trace => "TRC",
-            KiteLogLevel.Debug => "DBG",
-            KiteLogLevel.Info => "INF",
-            KiteLogLevel.Warning => "WRN",
-            KiteLogLevel.Error => "ERR",
-            KiteLogLevel.Fatal => "FTL",
-            _ => "INF"
+            KiteLogLevel.Trace => ("TRC", "grey"),
+            KiteLogLevel.Debug => ("DBG", "blue"),
+            KiteLogLevel.Info => ("INF", "deepskyblue1"),
+            KiteLogLevel.Warning => ("WRN", "bold gold1"),
+            KiteLogLevel.Error => ("ERR", "bold red1"),
+            KiteLogLevel.Fatal => ("FTL", "bold white on red1"),
+            _ => ("INF", "deepskyblue1")
         };
-        string tracePart = string.IsNullOrEmpty(rec.TraceId) ? string.Empty : $" trace={rec.TraceId}";
+
+        string tracePart = string.IsNullOrEmpty(rec.TraceId) ? string.Empty : $" [magenta]trace={KiteConsole.Esc(rec.TraceId)}[/]";
         string attrPart = rec.Attributes is { Count: > 0 }
-            ? " {" + string.Join(", ", rec.Attributes.Select(kv => $"{kv.Key}={kv.Value}")) + "}"
+            ? " [grey]{" + KiteConsole.Esc(string.Join(", ", rec.Attributes.Select(kv => $"{kv.Key}={kv.Value}"))) + "}[/]"
             : string.Empty;
-        string formatted = $"{rec.TimestampUtc:yyyy-MM-dd HH:mm:ss.fff} [{lvlTag}] [{rec.App}/{rec.Worker}]{tracePart} {rec.Message}{attrPart}";
-        return new ValueTask(output.WriteLineAsync(formatted));
+
+        outConsole.MarkupLine(
+            $"[grey]{rec.TimestampUtc:yyyy-MM-dd HH:mm:ss.fff}[/] [[[{lvlStyle}]{lvlTag}[/]]] [[[cyan1]{KiteConsole.Esc(rec.App)}/{KiteConsole.Esc(rec.Worker)}[/]]]{tracePart} {KiteConsole.Esc(rec.Message)}{attrPart}");
+        return ValueTask.CompletedTask;
     }
 
-    private static async Task<int> ExportSchemaAsync(string[] args, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> ExportSchemaAsync(string[] args, IAnsiConsole outConsole, TextWriter rawOutput, IAnsiConsole errConsole, CancellationToken ct)
     {
         string target = args.Skip(1).FirstOrDefault(a => !a.StartsWith('-')) ?? "all";
         string? outDir = ReadOption(args, "--out");
@@ -617,7 +725,7 @@ public static class KiteCliRunner
             }
             catch (ArgumentException ex)
             {
-                await error.WriteLineAsync(ex.Message).ConfigureAwait(false);
+                KiteConsole.WriteError(errConsole, ex.Message);
                 return 1;
             }
 
@@ -626,11 +734,11 @@ public static class KiteCliRunner
                 Directory.CreateDirectory(outDir);
                 string filePath = Path.Combine(outDir, $"{kind.ToLowerInvariant()}.v1.schema.json");
                 await File.WriteAllTextAsync(filePath, schemaJson, ct).ConfigureAwait(false);
-                await output.WriteLineAsync($"Wrote {filePath}").ConfigureAwait(false);
+                KiteConsole.WriteSuccess(outConsole, $"Wrote {filePath}");
             }
             else
             {
-                await output.WriteLineAsync(schemaJson).ConfigureAwait(false);
+                await rawOutput.WriteLineAsync(schemaJson).ConfigureAwait(false);
             }
         }
 
@@ -649,32 +757,38 @@ public static class KiteCliRunner
         return null;
     }
 
-    private static void PrintUsage(TextWriter output)
+    private static void PrintUsage(IAnsiConsole console)
     {
-        output.WriteLine($"Kite Edge Server CLI ({GetVersionString()}, .NET 10)");
-        output.WriteLine("Usage: kite <command> [options]");
-        output.WriteLine("Commands:");
-        output.WriteLine("  init [--home <path>] [--host <name.localhost>]");
-        output.WriteLine("  paths | info [--home <path>]");
-        output.WriteLine("  ps    | instances");
-        output.WriteLine("  run [--home <path>] [--mesh <auto|leader|peer|off>] [--admin-port <port>] [--admin-basic <user:pass>] [--admin-token <token>]");
-        output.WriteLine("  admin [--port <n>] [--host <ip>] [--unix-socket <path>] [--basic <user:pass>] [--token <secret>] [--home <path>]");
-        output.WriteLine("  service <install|uninstall|start|stop|restart|status> [--name <kite>] [--home <path>] [--dry-run]");
-        output.WriteLine("  start [--home <path>]");
-        output.WriteLine("  stop [--home <path>]");
-        output.WriteLine("  status [--home <path>]");
-        output.WriteLine("  validate [--home <path>]");
-        output.WriteLine("  reload [--home <path>]");
-        output.WriteLine("  route-test <url> [--home <path>]");
-        output.WriteLine("  certs status [--home <path>]");
-        output.WriteLine("  logs [--app <id>] [--pool <id>] [--worker <id>] [--level <lvl>] [--q <query>] [--trace <id>] [--since <15m|1h>] [--lines <n>] [--tail] [--json] [--stats] [--home <path>]");
-        output.WriteLine("  logstore [--port <n>] [--host <ip>] [--unix-socket <path>] [--token <secret>] [--home <path>]");
-        output.WriteLine("  schema <server|pool|site|all> [--out <dir>]");
-        output.WriteLine("  history [--home <path>]");
-        output.WriteLine("  rollback <snapshotId> [--home <path>]");
-        output.WriteLine("  deploy --site <id> [--path <dir>] [--swap] [--home <path>]");
-        output.WriteLine("  import --format <nginx|caddy|iis> --file <path> [--apply] [--home <path>]");
-        output.WriteLine("  version | --version");
+        KiteConsole.WriteBanner(
+            console,
+            $"Kite Edge Server CLI v{GetVersionString()} (.NET 10)",
+            "Usage: kite <command> [options]");
+
+        static string Cmd(string name, string? opt = null, string nameStyle = "bold cyan1") =>
+            string.IsNullOrWhiteSpace(opt)
+                ? $"[{nameStyle}]{KiteConsole.Esc(name)}[/]"
+                : $"[{nameStyle}]{KiteConsole.Esc(name)}[/] [grey]{KiteConsole.Esc(opt)}[/]";
+
+        Table cmds = KiteConsole.CreateTable("Command", "Description");
+        cmds.AddRow(Cmd("wizard", "[--home <path>]", "bold springgreen2"), "Interactive Spectre.Console setup wizard (workspace, *.site.json, *.pool.json, Admin UI, OS service)");
+        cmds.AddRow(Cmd("init", "[--home <path>] [--host <name.localhost>] [--wizard]"), "Scaffold a .kite/ workspace (or launch interactive setup wizard)");
+        cmds.AddRow(Cmd("paths | info", "[--home <path>]"), "Show resolved KITE_HOME, binaries, and config directory tree");
+        cmds.AddRow(Cmd("ps | instances"), "List live Kite Edge Mesh instances on this host");
+        cmds.AddRow(Cmd("run", "[--home <path>] [--mesh auto|leader|peer|off] [--admin-port <n>] [--admin-basic <u:p>]"), "Run Kite.Server in the foreground with optional Headless Studio");
+        cmds.AddRow(Cmd("admin", "[--port <n>] [--host <ip>] [--basic <u:p>] [--token <secret>]"), "Run the Headless Web Studio standalone against a KITE_HOME");
+        cmds.AddRow(Cmd("service", "<install|uninstall|start|stop|restart|status> [--dry-run]"), "Manage Kite as a Windows Service, Linux systemd unit, or macOS launchd agent");
+        cmds.AddRow(Cmd("start | stop | status", "[--home <path>]"), "Control or inspect the background Kite.Server daemon");
+        cmds.AddRow(Cmd("validate | reload", "[--home <path>]"), "Validate *.site.json / *.pool.json configs or trigger atomic reload");
+        cmds.AddRow(Cmd("route-test", "<url> [--home <path>]"), "Dry-run Host/SNI, virtual path, gateway, and rewrite resolution");
+        cmds.AddRow(Cmd("certs status", "[--home <path>]"), "Inspect TLS PFX certificates, ACME, and mTLS policies");
+        cmds.AddRow(Cmd("logs", "[--app <id>] [--level <lvl>] [--q <query>] [--tail] [--stats] [--json]"), "Query, live-tail, or inspect Log Store metrics (online or offline)");
+        cmds.AddRow(Cmd("logstore", "[--port <n>] [--host <ip>] [--unix-socket <path>] [--token <secret>]"), "Run the Log Store ingestion and query server standalone");
+        cmds.AddRow(Cmd("schema", "<server|pool|site|all> [--out <dir>]"), "Export v1 JSON Schemas for editor autocomplete");
+        cmds.AddRow(Cmd("history | rollback", "<snapshotId> [--home <path>]"), "List automatic backups or atomically restore a previous snapshot");
+        cmds.AddRow(Cmd("deploy", "--site <id> [--path <dir>] [--swap]"), "Stage and swap Blue/Green deployment slots");
+        cmds.AddRow(Cmd("import", "--format <nginx|caddy|iis> --file <path> [--apply]"), "Convert Nginx, Caddy, or IIS configs into KITE_HOME");
+        cmds.AddRow(Cmd("version | --version"), "Print Kite CLI version and target RID");
+        console.Write(cmds);
     }
 
     internal static string GetVersionString()
@@ -687,41 +801,61 @@ public static class KiteCliRunner
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.3.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.4.0";
     }
 
-    private static async Task<int> PrintVersionAsync(TextWriter output)
+    private static int PrintVersion(IAnsiConsole outConsole, TextWriter rawOutput)
     {
-        await output.WriteLineAsync($"kite {GetVersionString()} ({RuntimeInformation.RuntimeIdentifier})").ConfigureAwait(false);
+        if (outConsole.Profile.Capabilities.Ansi)
+        {
+            outConsole.MarkupLine($"[bold deepskyblue1]kite[/] [bold springgreen2]{KiteConsole.Esc(GetVersionString())}[/] [grey]({KiteConsole.Esc(RuntimeInformation.RuntimeIdentifier)})[/]");
+        }
+        else
+        {
+            rawOutput.WriteLine($"kite {GetVersionString()} ({RuntimeInformation.RuntimeIdentifier})");
+        }
         return 0;
     }
 
-    private static async Task<int> PrintPathsAsync(KiteHomeLayout layout, TextWriter output)
+    private static int PrintPaths(KiteHomeLayout layout, IAnsiConsole console)
     {
         KiteManagementService.KiteServerLaunchTarget? serverTarget = KiteManagementService.LocateKiteServerLaunchTarget();
         string registryDir = KiteInstanceRegistry.ResolveRegistryDirectory();
         string? processPath = Environment.ProcessPath;
 
-        await output.WriteLineAsync($"Kite Version       : {GetVersionString()} ({RuntimeInformation.RuntimeIdentifier})").ConfigureAwait(false);
-        await output.WriteLineAsync($"OS / Arch          : {RuntimeInformation.OSDescription.Trim()} ({RuntimeInformation.ProcessArchitecture})").ConfigureAwait(false);
-        await output.WriteLineAsync($"CLI Binary         : {processPath ?? AppContext.BaseDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"Server Target      : {(serverTarget is null ? "<not found>" : $"{serverTarget.ResolvedBinaryPath} ({(serverTarget.IsNativeExecutable ? "native" : "dotnet")})")}").ConfigureAwait(false);
-        await output.WriteLineAsync($"KITE_HOME          : {layout.RootDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  Config Dir       : {layout.ConfigDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  Certs Dir        : {layout.CertsConfigDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  Plugins Dir      : {layout.PluginsDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  State Dir        : {layout.StateDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  Logs Dir         : {layout.LogsDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"KITE_REGISTRY_DIR  : {registryDir}").ConfigureAwait(false);
+        KiteConsole.WriteBanner(console, $"Kite Paths & Environment (v{GetVersionString()})");
+
+        Table tbl = KiteConsole.CreateKeyValueTable("Component", "Resolved Path / Info");
+        tbl.AddRow("[bold]Kite Version[/]", $"[springgreen2]{KiteConsole.Esc(GetVersionString())}[/] [grey]({KiteConsole.Esc(RuntimeInformation.RuntimeIdentifier)})[/]");
+        tbl.AddRow("[bold]OS / Arch[/]", $"{KiteConsole.Esc(RuntimeInformation.OSDescription.Trim())} ({RuntimeInformation.ProcessArchitecture})");
+        tbl.AddRow("[bold]CLI Binary[/]", KiteConsole.Esc(processPath ?? AppContext.BaseDirectory));
+        tbl.AddRow("[bold]Server Target[/]", serverTarget is null
+            ? "[gold1]<not found>[/]"
+            : $"{KiteConsole.Esc(serverTarget.ResolvedBinaryPath)} [grey]({(serverTarget.IsNativeExecutable ? "native" : "dotnet")})[/]");
+        tbl.AddRow("[bold]KITE_HOME[/]", $"[bold cyan1]{KiteConsole.Esc(layout.RootDirectory)}[/]");
+        tbl.AddRow("[bold]KITE_REGISTRY_DIR[/]", KiteConsole.Esc(registryDir));
+        console.Write(tbl);
+
+        var tree = new Tree($"[bold deepskyblue1]{KiteConsole.Esc(layout.RootDirectory)}[/]");
+        TreeNode cfg = tree.AddNode($"[cyan1]config[/] [grey]({KiteConsole.Esc(layout.ConfigDirectory)})[/]");
+        cfg.AddNode("server.json");
+        cfg.AddNode($"pools/*{KiteHomeLayout.PoolConfigExtension}");
+        cfg.AddNode($"sites/*{KiteHomeLayout.SiteConfigExtension}");
+        cfg.AddNode($"certs [grey]({KiteConsole.Esc(layout.CertsConfigDirectory)})[/]");
+        tree.AddNode($"[cyan1]plugins[/] [grey]({KiteConsole.Esc(layout.PluginsDirectory)})[/]");
+        tree.AddNode($"[cyan1]state[/] [grey]({KiteConsole.Esc(layout.StateDirectory)})[/]");
+        tree.AddNode($"[cyan1]logs[/] [grey]({KiteConsole.Esc(layout.LogsDirectory)})[/]");
+        console.Write(tree);
+
         if (OperatingSystem.IsLinux())
         {
-            await output.WriteLineAsync("Linux Privileged Ports Note: grant cap_net_bind_service=+ep on Kite.Server/kite (or run via systemd) to bind :80/:443 without fallback to :8080/:8443.").ConfigureAwait(false);
+            KiteConsole.WriteWarning(console, "Linux Privileged Ports Note: grant cap_net_bind_service=+ep on Kite.Server/kite (or run via systemd) to bind :80/:443 without fallback to :8080/:8443.");
         }
 
         return 0;
     }
 
-    private static async Task<int> StartDaemonAsync(KiteHomeLayout layout, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> StartDaemonAsync(KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
     {
         layout.EnsureDirectoriesCreated();
         var svc = new KiteManagementService(layout);
@@ -729,7 +863,7 @@ public static class KiteCliRunner
         bool started = await svc.EnsureServerDaemonRunningAsync(ct).ConfigureAwait(false);
         if (!started)
         {
-            await error.WriteLineAsync($"Failed to start Kite.Server background daemon for KITE_HOME '{layout.RootDirectory}'.").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, $"Failed to start Kite.Server background daemon for KITE_HOME '{layout.RootDirectory}'.");
             return 1;
         }
 
@@ -738,54 +872,84 @@ public static class KiteCliRunner
         string bindings = snap.ServerStatus is { ActiveBindings.Count: > 0 }
             ? string.Join(", ", snap.ServerStatus.ActiveBindings)
             : "(initializing)";
-        await output.WriteLineAsync($"Kite.Server running in background (PID={pid}, KITE_HOME={layout.RootDirectory}, bindings=[{bindings}]).").ConfigureAwait(false);
+        KiteConsole.WriteSuccess(outConsole, $"Kite.Server running in background (PID={pid}, KITE_HOME={layout.RootDirectory}, bindings=[{bindings}]).");
         return 0;
     }
 
-    private static async Task<int> StopDaemonAsync(KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> StopDaemonAsync(KiteHomeLayout layout, IAnsiConsole console, CancellationToken ct)
     {
         var svc = new KiteManagementService(layout);
         ManagementWorkspaceSnapshot snap = await svc.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
         if (!snap.IsServerOnline)
         {
-            await output.WriteLineAsync($"Kite.Server is not running for KITE_HOME '{layout.RootDirectory}'.").ConfigureAwait(false);
+            KiteConsole.WriteInfo(console, $"Kite.Server is not running for KITE_HOME '{layout.RootDirectory}'.");
             return 0;
         }
 
         int oldPid = snap.ServerStatus?.ServerPid ?? 0;
         await svc.StopServerDaemonAsync(ct).ConfigureAwait(false);
-        await output.WriteLineAsync($"Stopped Kite.Server (PID={oldPid}) for KITE_HOME '{layout.RootDirectory}'.").ConfigureAwait(false);
+        KiteConsole.WriteSuccess(console, $"Stopped Kite.Server (PID={oldPid}) for KITE_HOME '{layout.RootDirectory}'.");
         return 0;
     }
 
-    private static async Task<int> StatusAsync(KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> StatusAsync(KiteHomeLayout layout, IAnsiConsole console, CancellationToken ct)
     {
         var svc = new KiteManagementService(layout);
         ManagementWorkspaceSnapshot snap = await svc.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
+
+        Table summary = KiteConsole.CreateKeyValueTable("Metric", "State");
         if (!snap.IsServerOnline || snap.ServerStatus is null)
         {
-            await output.WriteLineAsync($"Status    : Stopped").ConfigureAwait(false);
-            await output.WriteLineAsync($"KITE_HOME : {layout.RootDirectory}").ConfigureAwait(false);
-            return 0;
+            summary.AddRow("[bold]Status[/]", KiteConsole.StateBadge(running: false, stoppedText: "Stopped"));
+            summary.AddRow("[bold]KITE_HOME[/]", KiteConsole.Esc(layout.RootDirectory));
+            summary.AddRow("[bold]Configured[/]", $"{snap.Sites.Count} site(s), {snap.Pools.Count} pool(s)");
+            KiteConsole.WritePanel(console, "Kite Server Status", summary, KiteConsole.BrandWarn);
+        }
+        else
+        {
+            ServerStatus s = snap.ServerStatus;
+            summary.AddRow("[bold]Status[/]", $"{KiteConsole.StateBadge(running: true, runningText: "Running")} [grey](PID={s.ServerPid}, role={s.MeshRole}, id={KiteConsole.Esc(s.InstanceId)})[/]");
+            summary.AddRow("[bold]KITE_HOME[/]", KiteConsole.Esc(layout.RootDirectory));
+            summary.AddRow("[bold]Started (UTC)[/]", $"{s.StartedAtUtc:O}");
+            summary.AddRow("[bold]Bindings[/]", s.ActiveBindings.Count > 0 ? $"[cyan1]{KiteConsole.Esc(string.Join(", ", s.ActiveBindings))}[/]" : "[grey]-[/]");
+            summary.AddRow("[bold]Traffic[/]", $"[springgreen2]{s.TotalRequestsProcessed:N0}[/] total requests | {snap.Sites.Count} site(s) | {snap.Pools.Count} pool(s)");
+            KiteConsole.WritePanel(console, "Kite Server Status", summary, KiteConsole.BrandSuccess);
         }
 
-        ServerStatus s = snap.ServerStatus;
-        await output.WriteLineAsync($"Status    : Running (PID={s.ServerPid}, role={s.MeshRole}, id={s.InstanceId})").ConfigureAwait(false);
-        await output.WriteLineAsync($"KITE_HOME : {layout.RootDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"Started   : {s.StartedAtUtc:O}").ConfigureAwait(false);
-        await output.WriteLineAsync($"Bindings  : {(s.ActiveBindings.Count > 0 ? string.Join(", ", s.ActiveBindings) : "-")}").ConfigureAwait(false);
-        await output.WriteLineAsync($"Sites     : {snap.Sites.Count} configured | Pools: {snap.Pools.Count} | Total Requests: {s.TotalRequestsProcessed}").ConfigureAwait(false);
+        if (snap.Sites.Count > 0)
+        {
+            Table sitesTable = KiteConsole.CreateTable("Site", "State", "Mode", "Pool", "Bindings");
+            foreach (SiteCompositeView site in snap.Sites)
+            {
+                bool running = site.EffectiveState == RuntimeResourceState.Started;
+                string bindings = string.Join(", ", site.Config.Bindings.Select(static b => b.ToDisplayEndpoint()));
+                sitesTable.AddRow(
+                    $"[bold deepskyblue1]{KiteConsole.Esc(site.Config.Id)}[/]",
+                    KiteConsole.StateBadge(running),
+                    site.Config.RootApplication.HostingMode.ToString(),
+                    $"[cyan1]{KiteConsole.Esc(site.Config.RootApplication.PoolId)}[/]",
+                    KiteConsole.Esc(bindings));
+            }
+            console.Write(sitesTable);
+        }
+
         return 0;
     }
 
-    private static async Task<int> InitWorkspaceAsync(string[] args, TextWriter output, CancellationToken ct)
+    private static async Task<int> InitWorkspaceAsync(string[] args, IAnsiConsole outConsole, TextWriter rawOutput, TextWriter rawError, CancellationToken ct)
     {
+        bool runWizard = args.Any(static a => a.Equals("--wizard", StringComparison.OrdinalIgnoreCase) || a.Equals("-w", StringComparison.OrdinalIgnoreCase));
         string? homeOpt = ReadOption(args, "--home");
         string targetHome = !string.IsNullOrWhiteSpace(homeOpt)
             ? Path.GetFullPath(homeOpt)
             : Path.Combine(Environment.CurrentDirectory, ".kite");
 
         var layout = new KiteHomeLayout(targetHome);
+        if (runWizard)
+        {
+            return await KiteSetupWizard.RunAsync(outConsole, layout, rawOutput, rawError, ct).ConfigureAwait(false);
+        }
+
         layout.EnsureDirectoriesCreated();
 
         string slug = KiteInstanceRegistry.ComputeAutoDomainSlug(targetHome);
@@ -807,56 +971,99 @@ public static class KiteCliRunner
             }, ct).ConfigureAwait(false);
         }
 
-        await output.WriteLineAsync($"Initialized Kite workspace at: {layout.RootDirectory}").ConfigureAwait(false);
-        await output.WriteLineAsync($"  Suggested mesh host: {siteHost} (configVersion={KiteConfigVersion.Current})").ConfigureAwait(false);
-        await output.WriteLineAsync("  Start it with: kite run").ConfigureAwait(false);
+        var tree = new Tree($"[bold deepskyblue1]{KiteConsole.Esc(layout.RootDirectory)}[/]");
+        TreeNode cfg = tree.AddNode("[cyan1]config/[/]");
+        cfg.AddNode("server.json");
+        cfg.AddNode($"pools/default-pool{KiteHomeLayout.PoolConfigExtension}");
+        cfg.AddNode($"sites/default-site{KiteHomeLayout.SiteConfigExtension}");
+
+        KiteConsole.WritePanel(outConsole, "Initialized Kite Workspace", tree, KiteConsole.BrandSuccess);
+        KiteConsole.WriteInfo(outConsole, $"Suggested mesh host : {siteHost} (configVersion={KiteConfigVersion.Current})");
+        KiteConsole.WriteInfo(outConsole, "Start server        : kite run");
+        KiteConsole.WriteInfo(outConsole, "Guided setup        : kite wizard");
         return 0;
     }
 
-    private static async Task<int> ListInstancesAsync(TextWriter output, CancellationToken ct)
+    private static async Task<int> ListInstancesAsync(IAnsiConsole console, CancellationToken ct)
     {
         var registry = new KiteInstanceRegistry();
         IReadOnlyList<InstanceDescriptor> instances = await registry.ListLiveInstancesAsync(ct).ConfigureAwait(false);
         if (instances.Count == 0)
         {
-            await output.WriteLineAsync($"No live Kite instances registered in '{registry.RootDirectory}'.").ConfigureAwait(false);
+            KiteConsole.WriteInfo(console, $"No live Kite instances registered in '{registry.RootDirectory}'.");
             return 0;
         }
 
-        await output.WriteLineAsync($"Live Kite Instances ({instances.Count}) [registry={registry.RootDirectory}]:").ConfigureAwait(false);
+        KiteConsole.WriteBanner(console, $"Live Kite Instances ({instances.Count})", $"Registry: {registry.RootDirectory}");
+
+        Table tbl = KiteConsole.CreateTable("Instance ID", "Role", "PID", "Direct URL", "Hosted Domains", "Ports", "KITE_HOME");
         foreach (InstanceDescriptor inst in instances)
         {
+            string roleStyle = inst.Role switch
+            {
+                InstanceRole.MeshLeader => "bold springgreen2",
+                InstanceRole.MeshPeer => "bold cyan1",
+                _ => "deepskyblue1"
+            };
             string hosts = inst.HostedDomains.Count > 0 ? string.Join(", ", inst.HostedDomains) : "*";
             string ports = inst.FrontDoorPorts.Count > 0 ? string.Join(",", inst.FrontDoorPorts) : "-";
-            await output.WriteLineAsync(
-                $"  {inst.InstanceId,-22} | {inst.Role,-10} | PID {inst.Pid,-7} | direct={inst.DirectHttpUrl ?? "-",-24} | hosts=[{hosts}] | ports=[{ports}] | home={inst.KiteHomePath}")
-                .ConfigureAwait(false);
-            foreach (string route in inst.PeerRoutesSummary)
-            {
-                await output.WriteLineAsync($"    -> mesh route: {route}").ConfigureAwait(false);
-            }
+            tbl.AddRow(
+                $"[bold]{KiteConsole.Esc(inst.InstanceId)}[/]",
+                $"[{roleStyle}]{inst.Role}[/]",
+                inst.Pid.ToString(),
+                KiteConsole.Esc(inst.DirectHttpUrl ?? "-"),
+                $"[cyan1]{KiteConsole.Esc(hosts)}[/]",
+                KiteConsole.Esc(ports),
+                $"[grey]{KiteConsole.Esc(inst.KiteHomePath)}[/]");
         }
+        console.Write(tbl);
+
+        var routes = instances.SelectMany(static i => i.PeerRoutesSummary).ToList();
+        if (routes.Count > 0)
+        {
+            var routeTree = new Tree("[bold cyan1]Active Edge Mesh Peer Routes[/]");
+            foreach (string route in routes)
+            {
+                routeTree.AddNode($"[springgreen2]→[/] {KiteConsole.Esc(route)}");
+            }
+            console.Write(routeTree);
+        }
+
         return 0;
     }
 
-    private static async Task<int> HistoryListAsync(KiteHomeLayout layout, TextWriter output, CancellationToken ct)
+    private static async Task<int> HistoryListAsync(KiteHomeLayout layout, IAnsiConsole console, CancellationToken ct)
     {
         var svc = new KiteManagementService(layout);
         IReadOnlyList<ConfigSnapshotSummary> snaps = await svc.History.ListSnapshotsAsync(ct).ConfigureAwait(false);
-        await output.WriteLineAsync($"Found {snaps.Count} configuration snapshot(s):").ConfigureAwait(false);
+
+        KiteConsole.WriteBanner(console, $"Configuration History ({snaps.Count} snapshot(s))");
+        if (snaps.Count == 0)
+        {
+            KiteConsole.WriteInfo(console, "No snapshots recorded yet.");
+            return 0;
+        }
+
+        Table tbl = KiteConsole.CreateTable("Snapshot ID", "Created (UTC)", "Resource", "Reason", "SHA-256");
         foreach (ConfigSnapshotSummary s in snaps)
         {
-            await output.WriteLineAsync($"  {s.SnapshotId} | {s.CreatedAtUtc:O} | {s.ResourceKind}:{s.ResourceId} | {s.Reason} | sha={s.Sha256}").ConfigureAwait(false);
+            tbl.AddRow(
+                $"[bold cyan1]{KiteConsole.Esc(s.SnapshotId)}[/]",
+                $"[grey]{s.CreatedAtUtc:O}[/]",
+                $"[deepskyblue1]{KiteConsole.Esc($"{s.ResourceKind}:{s.ResourceId}")}[/]",
+                KiteConsole.Esc(s.Reason),
+                $"[grey]{KiteConsole.Esc(s.Sha256)}[/]");
         }
+        console.Write(tbl);
         return 0;
     }
 
-    private static async Task<int> HistoryRollbackAsync(string[] args, KiteHomeLayout layout, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> HistoryRollbackAsync(string[] args, KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
     {
         string? snapshotId = args.Skip(1).FirstOrDefault(a => !a.StartsWith('-'));
         if (string.IsNullOrWhiteSpace(snapshotId))
         {
-            await error.WriteLineAsync("Usage: kite rollback <snapshotId> [--home <path>]").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, "Usage: kite rollback <snapshotId> [--home <path>]");
             return 1;
         }
 
@@ -864,20 +1071,20 @@ public static class KiteCliRunner
         bool ok = await svc.RollbackSnapshotAsync(snapshotId, ct).ConfigureAwait(false);
         if (!ok)
         {
-            await error.WriteLineAsync($"Snapshot '{snapshotId}' not found.").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, $"Snapshot '{snapshotId}' not found.");
             return 1;
         }
 
-        await output.WriteLineAsync($"Rolled back configuration to snapshot '{snapshotId}'.").ConfigureAwait(false);
+        KiteConsole.WriteSuccess(outConsole, $"Rolled back configuration to snapshot '{snapshotId}'.");
         return 0;
     }
 
-    private static async Task<int> DeployBlueGreenAsync(string[] args, KiteHomeLayout layout, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> DeployBlueGreenAsync(string[] args, KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
     {
         string? siteId = ReadOption(args, "--site");
         if (string.IsNullOrWhiteSpace(siteId))
         {
-            await error.WriteLineAsync("Usage: kite deploy --site <id> [--path <dir>] [--swap]").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, "Usage: kite deploy --site <id> [--path <dir>] [--swap]");
             return 1;
         }
 
@@ -890,10 +1097,10 @@ public static class KiteCliRunner
             SiteConfig? staged = await svc.StageSiteSlotAsync(siteId, Path.GetFullPath(stagePath), ct).ConfigureAwait(false);
             if (staged is null)
             {
-                await error.WriteLineAsync($"Site '{siteId}' not found.").ConfigureAwait(false);
+                KiteConsole.WriteError(errConsole, $"Site '{siteId}' not found.");
                 return 1;
             }
-            await output.WriteLineAsync($"Staged path '{staged.RootApplication.StagingPhysicalPath}' onto standby slot for site '{siteId}' (active={staged.RootApplication.ActiveSlot}).").ConfigureAwait(false);
+            KiteConsole.WriteInfo(outConsole, $"Staged path '{staged.RootApplication.StagingPhysicalPath}' onto standby slot for site '{siteId}' (active={staged.RootApplication.ActiveSlot}).");
         }
 
         if (doSwap)
@@ -901,16 +1108,16 @@ public static class KiteCliRunner
             SiteConfig? swapped = await svc.SwapSiteSlotAsync(siteId, ct).ConfigureAwait(false);
             if (swapped is null)
             {
-                await error.WriteLineAsync($"Cannot swap slot for '{siteId}': no staging path configured.").ConfigureAwait(false);
+                KiteConsole.WriteError(errConsole, $"Cannot swap slot for '{siteId}': no staging path configured.");
                 return 1;
             }
-            await output.WriteLineAsync($"Swapped active slot for '{siteId}' -> {swapped.RootApplication.ActiveSlot} ({swapped.RootApplication.PhysicalPath}).").ConfigureAwait(false);
+            KiteConsole.WriteSuccess(outConsole, $"Swapped active slot for '{siteId}' -> {swapped.RootApplication.ActiveSlot} ({swapped.RootApplication.PhysicalPath}).");
         }
 
         return 0;
     }
 
-    private static async Task<int> ImportLegacyCliAsync(string[] args, KiteHomeLayout layout, TextWriter output, TextWriter error, CancellationToken ct)
+    private static async Task<int> ImportLegacyCliAsync(string[] args, KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
     {
         string? format = ReadOption(args, "--format");
         string? file = ReadOption(args, "--file");
@@ -918,18 +1125,41 @@ public static class KiteCliRunner
 
         if (string.IsNullOrWhiteSpace(format) || string.IsNullOrWhiteSpace(file) || !File.Exists(file))
         {
-            await error.WriteLineAsync("Usage: kite import --format <nginx|caddy|iis> --file <path> [--apply]").ConfigureAwait(false);
+            KiteConsole.WriteError(errConsole, "Usage: kite import --format <nginx|caddy|iis> --file <path> [--apply]");
             return 1;
         }
 
         string content = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
         var svc = new KiteManagementService(layout);
         var result = await svc.ImportLegacyConfigAsync(format, content, apply, ct).ConfigureAwait(false);
+
+        if (result.Sites.Count > 0)
+        {
+            Table tbl = KiteConsole.CreateTable("Imported Site", "Pool", "Hosting Mode", "Bindings");
+            foreach (SiteConfig s in result.Sites)
+            {
+                tbl.AddRow(
+                    $"[bold cyan1]{KiteConsole.Esc(s.Id)}[/]",
+                    KiteConsole.Esc(s.RootApplication.PoolId),
+                    s.RootApplication.HostingMode.ToString(),
+                    KiteConsole.Esc(string.Join(", ", s.Bindings.Select(static b => b.ToDisplayEndpoint()))));
+            }
+            outConsole.Write(tbl);
+        }
+
         foreach (string note in result.Notes)
         {
-            await output.WriteLineAsync(note).ConfigureAwait(false);
+            KiteConsole.WriteInfo(outConsole, note);
         }
-        await output.WriteLineAsync(apply ? "Applied imported configuration to KITE_HOME." : "Dry-run complete. Re-run with --apply to write config files.").ConfigureAwait(false);
+
+        if (apply)
+        {
+            KiteConsole.WriteSuccess(outConsole, "Applied imported configuration to KITE_HOME.");
+        }
+        else
+        {
+            KiteConsole.WriteWarning(outConsole, "Dry-run complete. Re-run with --apply to write config files.");
+        }
         return 0;
     }
 }
