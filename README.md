@@ -10,6 +10,7 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+- [Running Kite: `kite run` vs. `kite start` vs. `kite service install` vs. `kite admin`](#running-kite-kite-run-vs-kite-start-vs-kite-service-install-vs-kite-admin)
 - [Installing & Running as a Service](#installing--running-as-a-service)
 - [Core Concepts (`KITE_HOME`, Sites vs. Pools, Hot Reload)](#core-concepts)
 - [Static Files, Caching, Compression & SPAs](#static-files-caching-compression--spas)
@@ -119,6 +120,24 @@ Five runnable apps sit under [`samples/`](./samples) with ready-to-copy site and
 To test the Node.js or Python sample locally, copy its `kite.pool.json` into `<KITE_HOME>/config/pools/` and `kite.site.json` into `<KITE_HOME>/config/sites/` (adjusting `physicalPath` to match your checkout):
 - **Node.js** (`http://localhost:8081`): `/`, `/api/telemetry`, `/sse/events`, `POST /api/echo`
 - **Python** (`http://localhost:8082`): `/`, `/api/info`, `/sse/stream`, `POST /api/echo`
+
+---
+
+## Running Kite: `kite run` vs. `kite start` vs. `kite service install` vs. `kite admin`
+
+Kite gives you four entrypoints depending on whether you want a foreground server, a quick background daemon, a reboot-safe OS service, or just the web management UI:
+
+| Command | What It Starts | How It Runs | Survives Reboot / Auto-Restarts | Embedded Headless Studio (`adminUi`) | Controlled By | Best For |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`kite run`** | `Kite.Server` (+ optional `adminUi`) | Foreground in your current terminal (blocks until `Ctrl+C` / `SIGTERM`) | No (unless supervised by Docker/K8s) | Yes (`--admin-port` or `server.json`) | `Ctrl+C` / `SIGTERM` | Local dev, debugging, Docker / Kubernetes containers (PID 1) |
+| **`kite start`** | `Kite.Server` only | Spawns a detached background process and returns immediately | No | No — pair with `kite admin` if needed | `kite status`, `kite stop` | Ad-hoc background runs, CI jobs, non-admin dev machines |
+| **`kite service install`** | `kite run` by default (`Kite.Server` with `--engine-only`) | Registers with Windows SCM, Linux `systemd`, or macOS `launchd` | Yes (auto-start at boot/login + crash restart) | Yes (unless `--engine-only` is passed) | `kite service start\|stop\|restart\|status\|uninstall` (or `sc.exe` / `systemctl` / `launchctl`) | Production servers, VPSes, always-on hosts |
+| **`kite admin`** | Headless Web Studio (`HeadlessAdminHost`) only | Foreground in your current terminal (does **not** start `Kite.Server` or lock `server.lock`) | No | Yes (this *is* the standalone Admin UI; reads `server.json` + `--port`/`--basic`/`--token`) | `Ctrl+C` / `SIGTERM` | Managing a `kite start` or `--engine-only` service over SSH, or editing configs / offline logs while the server is stopped |
+
+A few practical notes so they don't trip you up:
+- **`kite service install` only registers the service on Windows and Linux** — start it afterward with `kite service start` (or `sudo systemctl start kite`). On macOS it writes the LaunchAgent plist and loads it immediately.
+- **Pick one server runner per `KITE_HOME`**: `kite run`, `kite start`, and `kite service` all take an exclusive lock at `<KITE_HOME>/state/server.lock`. Don't start a second server against a directory already owned by an active service—pass a separate `--home` (or `kite init` in a repo folder) if you want another local instance on the Edge Mesh.
+- **`kite admin` does not take `server.lock`**: you can launch `kite admin --home /var/lib/kite --port 9090 --basic "admin:change-me"` on demand alongside a running `kite start` or `kite service`, or while the server is stopped, and shut it down as soon as you're done without touching live traffic.
 
 ---
 
