@@ -154,9 +154,11 @@ public sealed class GridConfig
 {
     public bool Enabled { get; set; } = false;
     public string? CoordinatorUrl { get; set; }
+    public List<string> FallbackCoordinatorUrls { get; set; } = [];
     public string? JoinToken { get; set; }
     public string Region { get; set; } = "default";
     public string? NodeId { get; set; }
+    public string? NodeIdentityPrivateKeyPem { get; set; }
     public int MaxConcurrentJobs { get; set; } = 4;
     public int MaxMemoryMbPerJob { get; set; } = 16;
     public ulong MaxFuelPerJob { get; set; } = 10_000_000;
@@ -166,6 +168,22 @@ public sealed class GridConfig
     public double PauseAboveLocalRps { get; set; } = 500.0;
     public bool RequireSignedModules { get; set; } = true;
     public List<string> TrustedSigningPublicKeys { get; set; } = [];
+    public GridCapabilityPolicy Capabilities { get; set; } = new();
+}
+
+/// <summary>
+/// Opt-in host capabilities granted to Kite Grid Wasm workers. Everything is disabled by default
+/// (strict zero-capability sandbox).
+/// </summary>
+public sealed class GridCapabilityPolicy
+{
+    public bool AllowEphemeralKv { get; set; } = false;
+    public int MaxKvKeysPerWorker { get; set; } = 64;
+    public int MaxKvValueBytes { get; set; } = 16_384;
+    public List<string> AllowedFetchHosts { get; set; } = [];
+    public int MaxFetchCallsPerJob { get; set; } = 4;
+    public int MaxFetchResponseBytes { get; set; } = 262_144;
+    public bool AllowPrivateNetworkFetch { get; set; } = false;
 }
 
 public sealed class HttpTransportConfig
@@ -536,12 +554,24 @@ public sealed class AuthenticationConfig
     public string? JwtIssuer { get; set; }
     public string? JwtAudience { get; set; }
     public string? JwtSigningKey { get; set; }
+    public string? JwtJwksUrl { get; set; }
+    public string? JwtJwksJson { get; set; }
+    public int JwtJwksCacheTtlSeconds { get; set; } = 300;
     public bool ApiKeyEnabled { get; set; } = false;
     public string ApiKeyHeaderName { get; set; } = "X-API-Key";
     public List<string> AllowedApiKeys { get; set; } = [];
+    public Dictionary<string, ApiKeyTierConfig> ApiKeyTiers { get; set; } = new(StringComparer.Ordinal);
     public bool BasicAuthEnabled { get; set; } = false;
     public string BasicAuthRealm { get; set; } = "Kite Restricted";
     public Dictionary<string, string> BasicAuthUsers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class ApiKeyTierConfig
+{
+    public string TierName { get; set; } = "standard";
+    public string? PrincipalName { get; set; }
+    public int PermitLimit { get; set; } = 60;
+    public int WindowSeconds { get; set; } = 60;
 }
 
 public sealed class IpRestrictionsConfig

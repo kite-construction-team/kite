@@ -36,6 +36,8 @@ public static class KiteGridCli
             "status" => await StatusAsync(layout, outConsole, ct).ConfigureAwait(false),
             "coordinator" => await RunCoordinatorAsync(args, layout, outConsole, ct).ConfigureAwait(false),
             "deploy" => await DeployAsync(args, outConsole, errConsole, ct).ConfigureAwait(false),
+            "map" => await MapBatchAsync(args, layout, outConsole, errConsole, ct).ConfigureAwait(false),
+            "new" => await ScaffoldWorkerAsync(args, outConsole, errConsole, ct).ConfigureAwait(false),
             "nodes" => await ListNodesAsync(args, layout, outConsole, errConsole, ct).ConfigureAwait(false),
             "test" => await TestLocalWorkerAsync(args, outConsole, errConsole, ct).ConfigureAwait(false),
             "keygen" => await KeygenAsync(args, outConsole, ct).ConfigureAwait(false),
@@ -63,16 +65,20 @@ public static class KiteGridCli
                 : $"[bold cyan1]{KiteConsole.Esc(name)}[/] [grey]{KiteConsole.Esc(opt)}[/]";
 
         Table tbl = KiteConsole.CreateTable("Subcommand", "Description");
-        tbl.AddRow(Cmd("enable", "--coordinator <url> [--region <r>] [--max-jobs 4] [--max-mem-mb 16] [--token <t>] [--trust-key <pub>] [--allow-unsigned]"),
+        tbl.AddRow(Cmd("enable", "--coordinator <url> [--fallback <url>] [--region <r>] [--max-jobs 4] [--max-mem-mb 16] [--timeout-ms 250] [--token <t>] [--trust-key <pub>] [--identity-key <pem>] [--allow-kv] [--allow-unsigned]"),
             "Opt in this Kite instance to contribute sandboxed Wasm HTTP compute");
         tbl.AddRow(Cmd("disable", "[--home <path>]"),
             "Opt out and disconnect this Kite instance from the Grid");
         tbl.AddRow(Cmd("status", "[--home <path>]"),
             "Show local Grid contributor config and live telemetry");
-        tbl.AddRow(Cmd("coordinator", "[--port 8480] [--host 127.0.0.1] [--token <secret>] [--home <path>]"),
+        tbl.AddRow(Cmd("coordinator", "[--port 8480] [--host 127.0.0.1] [--token <secret>] [--job-timeout-ms 5000] [--pin-node <pub>] [--home <path>]"),
             "Run a self-hosted Kite Grid Coordinator (HTTP ingress + WebSocket broker)");
         tbl.AddRow(Cmd("deploy", "<worker.wasm> --name <slug> --coordinator <url> [--token <t>] [--sign-key <pem>]"),
             "Upload (and sign with ECDSA-P384 + ML-DSA-87) a Wasm HTTP worker to a Coordinator");
+        tbl.AddRow(Cmd("map", "<slug> --inputs <batch.json> [--coordinator <url>] [--token <t>] [--region <r>] [--parallel 16]"),
+            "Fan out a batch of HTTP compute jobs across all healthy Grid nodes");
+        tbl.AddRow(Cmd("new", "<name> [--lang rust|go|ts] [--out <dir>]"),
+            "Scaffold a new Wasm HTTP worker project using Kite's zero-dependency SDK");
         tbl.AddRow(Cmd("nodes", "[--coordinator <url>] [--token <t>]"),
             "List live connected contributor nodes on a Coordinator");
         tbl.AddRow(Cmd("test", "<worker.wasm> [METHOD] [PATH] [--body <text>] [--max-fuel <n>] [--max-mem-mb <n>] [--timeout-ms <n>]"),
@@ -100,7 +106,10 @@ public static class KiteGridCli
         string? region = KiteCliRunner.ReadOption(args, "--region");
         string? nodeId = KiteCliRunner.ReadOption(args, "--node-id");
         string? trustKey = KiteCliRunner.ReadOption(args, "--trust-key");
+        string? fallbackCoordinator = KiteCliRunner.ReadOption(args, "--fallback");
+        string? identityKeyPath = KiteCliRunner.ReadOption(args, "--identity-key");
         bool allowUnsigned = args.Any(static a => a.Equals("--allow-unsigned", StringComparison.OrdinalIgnoreCase));
+        bool allowKv = args.Any(static a => a.Equals("--allow-kv", StringComparison.OrdinalIgnoreCase));
 
         int? maxJobs = int.TryParse(KiteCliRunner.ReadOption(args, "--max-jobs"), out int mj) ? mj : null;
         int? maxMem = int.TryParse(KiteCliRunner.ReadOption(args, "--max-mem-mb"), out int mm) ? mm : null;
@@ -109,6 +118,24 @@ public static class KiteGridCli
         double? pauseRps = double.TryParse(KiteCliRunner.ReadOption(args, "--pause-rps"), out double pr) ? pr : null;
 
         string normalizedWs = KiteGridNodeAgent.NormalizeWebSocketUri(coordinator).ToString();
+        string? identityPem = null;
+        if (!string.IsNullOrWhiteSpace(identityKeyPath))
+        {
+            if (!File.Exists(identityKeyPath))
+            {
+                KiteConsole.WriteError(errConsole, $"Identity key file not found: '{identityKeyPath}'.");
+                return 1;
+            }
+            identityPem = await File.ReadAllTextAsync(identityKeyPath, ct).ConfigureAwait(false);
+        }
+
+        string? resolvedTrustKey = null;
+        if (!string.IsNullOrWhiteSpace(trustKey))
+        {
+            resolvedTrustKey = File.Exists(trustKey.Trim())
+                ? (await File.ReadAllTextAsync(trustKey.Trim(), ct).ConfigureAwait(false)).Trim()
+                : trustKey.Trim();
+        }
 
         var svc = new KiteManagementService(layout);
         await svc.EnsureDefaultWorkspaceSeededAsync(ct).ConfigureAwait(false);
@@ -116,22 +143,31 @@ public static class KiteGridCli
         {
             srv.Grid.Enabled = true;
             srv.Grid.CoordinatorUrl = normalizedWs;
+            if (!string.IsNullOrWhiteSpace(fallbackCoordinator))
+            {
+                string fbWs = KiteGridNodeAgent.NormalizeWebSocketUri(fallbackCoordinator).ToString();
+                if (!srv.Grid.FallbackCoordinatorUrls.Contains(fbWs, StringComparer.OrdinalIgnoreCase))
+                {
+                    srv.Grid.FallbackCoordinatorUrls.Add(fbWs);
+                }
+            }
             if (token is not null) srv.Grid.JoinToken = string.IsNullOrWhiteSpace(token) ? null : token.Trim();
             if (!string.IsNullOrWhiteSpace(region)) srv.Grid.Region = region.Trim();
             if (!string.IsNullOrWhiteSpace(nodeId)) srv.Grid.NodeId = nodeId.Trim();
+            if (identityPem is not null) srv.Grid.NodeIdentityPrivateKeyPem = identityPem;
             if (maxJobs.HasValue) srv.Grid.MaxConcurrentJobs = Math.Clamp(maxJobs.Value, 1, 64);
             if (maxMem.HasValue) srv.Grid.MaxMemoryMbPerJob = Math.Clamp(maxMem.Value, 1, 256);
             if (maxFuel.HasValue) srv.Grid.MaxFuelPerJob = Math.Max(10_000UL, maxFuel.Value);
-            if (timeoutMs.HasValue) srv.Grid.MaxExecutionMs = Math.Clamp(timeoutMs.Value, 20, 30_000);
+            if (timeoutMs.HasValue) srv.Grid.MaxExecutionMs = Math.Clamp(timeoutMs.Value, 20, 300_000);
             if (pauseRps.HasValue) srv.Grid.PauseAboveLocalRps = Math.Max(0, pauseRps.Value);
             if (allowUnsigned) srv.Grid.RequireSignedModules = false;
-            if (!string.IsNullOrWhiteSpace(trustKey))
+            if (allowKv) srv.Grid.Capabilities.AllowEphemeralKv = true;
+            if (!string.IsNullOrWhiteSpace(resolvedTrustKey))
             {
-                string trimmedKey = trustKey.Trim();
                 srv.Grid.RequireSignedModules = true;
-                if (!srv.Grid.TrustedSigningPublicKeys.Contains(trimmedKey, StringComparer.Ordinal))
+                if (!srv.Grid.TrustedSigningPublicKeys.Contains(resolvedTrustKey, StringComparer.Ordinal))
                 {
-                    srv.Grid.TrustedSigningPublicKeys.Add(trimmedKey);
+                    srv.Grid.TrustedSigningPublicKeys.Add(resolvedTrustKey);
                 }
             }
         }, ct).ConfigureAwait(false);
@@ -207,12 +243,24 @@ public static class KiteGridCli
         int port = int.TryParse(KiteCliRunner.ReadOption(args, "--port"), out int p) ? Math.Clamp(p, 0, 65535) : 8480;
         string host = KiteCliRunner.ReadOption(args, "--host")?.Trim() is { Length: > 0 } h ? h : "127.0.0.1";
         string? token = KiteCliRunner.ReadOption(args, "--token");
+        int jobTimeoutMs = int.TryParse(KiteCliRunner.ReadOption(args, "--job-timeout-ms"), out int jt) ? Math.Clamp(jt, 250, 600_000) : 5_000;
+        string? pinNodeOpt = KiteCliRunner.ReadOption(args, "--pin-node");
+        List<string>? pinnedKeys = null;
+        if (!string.IsNullOrWhiteSpace(pinNodeOpt))
+        {
+            string val = File.Exists(pinNodeOpt.Trim())
+                ? (await File.ReadAllTextAsync(pinNodeOpt.Trim(), ct).ConfigureAwait(false)).Trim()
+                : pinNodeOpt.Trim();
+            pinnedKeys = [val];
+        }
 
         var opts = new KiteGridCoordinatorOptions(
             Port: port,
             ListenHost: host,
             JoinToken: string.IsNullOrWhiteSpace(token) ? null : token.Trim(),
-            StorageDirectory: layout.GridModulesDirectory);
+            StorageDirectory: layout.GridModulesDirectory,
+            JobTimeoutMs: jobTimeoutMs,
+            PinnedNodePublicKeys: pinnedKeys);
 
         await using var coordinator = new KiteGridCoordinator(opts);
         await coordinator.StartAsync(ct).ConfigureAwait(false);
@@ -480,6 +528,158 @@ public static class KiteGridCli
             KiteConsole.WritePanel(outConsole, $"Generated Post-Quantum Hybrid Grid Keypair ({suite})", tbl, KiteConsole.BrandSuccess);
         }
 
+        return 0;
+    }
+
+    private static async Task<int> MapBatchAsync(
+        string[] args,
+        KiteHomeLayout layout,
+        IAnsiConsole outConsole,
+        IAnsiConsole errConsole,
+        CancellationToken ct)
+    {
+        string? slug = args.Skip(1).FirstOrDefault(static a => !a.StartsWith('-'));
+        string? inputsFile = KiteCliRunner.ReadOption(args, "--inputs");
+        string? coordinator = KiteCliRunner.ReadOption(args, "--coordinator");
+        string? token = KiteCliRunner.ReadOption(args, "--token");
+        string? region = KiteCliRunner.ReadOption(args, "--region");
+        int parallel = int.TryParse(KiteCliRunner.ReadOption(args, "--parallel"), out int p) ? Math.Clamp(p, 1, 64) : 16;
+
+        if (string.IsNullOrWhiteSpace(coordinator))
+        {
+            var svc = new KiteManagementService(layout);
+            ManagementWorkspaceSnapshot snap = await svc.GetWorkspaceSnapshotAsync(ct).ConfigureAwait(false);
+            coordinator = snap.ServerConfig.Grid.CoordinatorUrl;
+            token ??= snap.ServerConfig.Grid.JoinToken;
+        }
+
+        if (string.IsNullOrWhiteSpace(slug) || string.IsNullOrWhiteSpace(inputsFile) || !File.Exists(inputsFile) || string.IsNullOrWhiteSpace(coordinator))
+        {
+            KiteConsole.WriteError(errConsole, "Usage: kite grid map <slug> --inputs <batch.json> --coordinator <url> [--token <t>] [--region <r>] [--parallel 16]");
+            return 1;
+        }
+
+        string rawJson = await File.ReadAllTextAsync(inputsFile, ct).ConfigureAwait(false);
+        GridMapRequest? parsed = JsonSerializer.Deserialize(rawJson, GridJsonContext.Default.GridMapRequest);
+        if (parsed is null || parsed.Items.Count == 0)
+        {
+            KiteConsole.WriteError(errConsole, "Input JSON must contain an 'items' array of GridHttpRequest objects.");
+            return 1;
+        }
+
+        using var client = new KiteGridClient(coordinator, token);
+        GridMapResponse result = await client.MapAsync(slug, parsed.Items, region ?? parsed.PreferredRegion, parallel, ct).ConfigureAwait(false);
+
+        Table tbl = KiteConsole.CreateTable("#", "Node", "Region", "Status", "Duration", "Fuel");
+        foreach (GridMapItemResult item in result.Results)
+        {
+            string statusText = item.Succeeded
+                ? $"[springgreen2]{item.Response?.Status ?? 200}[/]"
+                : $"[red1]ERR: {KiteConsole.Esc(item.Error)}[/]";
+            tbl.AddRow(
+                item.Index.ToString(),
+                KiteConsole.Esc(item.NodeId ?? "-"),
+                KiteConsole.Esc(item.Region ?? "-"),
+                statusText,
+                $"{item.DurationMs:F2} ms",
+                $"{item.FuelConsumed:N0}");
+        }
+        outConsole.Write(tbl);
+        KiteConsole.WriteSuccess(outConsole, $"Map '{slug}' completed: {result.SucceededCount}/{result.TotalItems} succeeded in {result.TotalDurationMs:F2} ms ({result.TotalFuelConsumed:N0} total fuel).");
+        return result.FailedCount == 0 ? 0 : 1;
+    }
+
+    private static async Task<int> ScaffoldWorkerAsync(
+        string[] args,
+        IAnsiConsole outConsole,
+        IAnsiConsole errConsole,
+        CancellationToken ct)
+    {
+        string? name = args.Skip(1).FirstOrDefault(static a => !a.StartsWith('-'));
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            KiteConsole.WriteError(errConsole, "Usage: kite grid new <name> [--lang rust|go|ts] [--out <dir>]");
+            return 1;
+        }
+
+        string lang = (KiteCliRunner.ReadOption(args, "--lang") ?? "rust").Trim().ToLowerInvariant();
+        string targetDir = Path.GetFullPath(KiteCliRunner.ReadOption(args, "--out") ?? Path.Combine(Environment.CurrentDirectory, name.Trim()));
+        Directory.CreateDirectory(targetDir);
+
+        switch (lang)
+        {
+            case "rust" or "rs":
+            {
+                Directory.CreateDirectory(Path.Combine(targetDir, "src"));
+                await File.WriteAllTextAsync(Path.Combine(targetDir, "Cargo.toml"), $$"""
+                    [package]
+                    name = "{{name.Trim().ToLowerInvariant()}}"
+                    version = "0.1.0"
+                    edition = "2021"
+
+                    [dependencies]
+                    # Point to Kite's zero-dependency SDK (adjust path as needed):
+                    # kite-grid-worker = { path = "../sdk/rust/kite-grid-worker" }
+                    """, ct).ConfigureAwait(false);
+                await File.WriteAllTextAsync(Path.Combine(targetDir, "src", "main.rs"), """
+                    use std::io::{self, Read, Write};
+
+                    fn main() {
+                        let mut input = String::new();
+                        let _ = io::stdin().read_to_string(&mut input);
+                        let body = format!(r#"{{"status":200,"headers":{"Content-Type":"application/json"},"bodyText":"{\"ok\":true}"}}"#);
+                        let _ = io::stdout().write_all(body.as_bytes());
+                    }
+                    """, ct).ConfigureAwait(false);
+                break;
+            }
+            case "go" or "golang":
+            {
+                await File.WriteAllTextAsync(Path.Combine(targetDir, "go.mod"), $"module {name.Trim().ToLowerInvariant()}\n\ngo 1.22\n", ct).ConfigureAwait(false);
+                await File.WriteAllTextAsync(Path.Combine(targetDir, "main.go"), """
+                    package main
+
+                    import (
+                    	"encoding/json"
+                    	"os"
+                    )
+
+                    func main() {
+                    	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+                    		"status":   200,
+                    		"headers":  map[string]string{"Content-Type": "application/json"},
+                    		"bodyText": `{"ok":true,"worker":"go-wasi"}`,
+                    	})
+                    }
+                    """, ct).ConfigureAwait(false);
+                break;
+            }
+            case "ts" or "js" or "typescript" or "javascript":
+            {
+                await File.WriteAllTextAsync(Path.Combine(targetDir, "package.json"), $$"""
+                    {
+                      "name": "{{name.Trim().ToLowerInvariant()}}",
+                      "version": "0.1.0",
+                      "type": "module"
+                    }
+                    """, ct).ConfigureAwait(false);
+                await File.WriteAllTextAsync(Path.Combine(targetDir, "index.mjs"), """
+                    import { json, run } from "@kite/grid-worker";
+
+                    run((req) => {
+                      const who = req.queryParam("name") ?? "world";
+                      return json(200, { greeting: `Hello, ${who}!`, method: req.method, path: req.path })
+                        .header("X-Worker", "ts-sdk");
+                    });
+                    """, ct).ConfigureAwait(false);
+                break;
+            }
+            default:
+                KiteConsole.WriteError(errConsole, $"Unsupported language '{lang}'. Supported: rust, go, ts.");
+                return 1;
+        }
+
+        KiteConsole.WriteSuccess(outConsole, $"Scaffolded Kite Grid '{lang}' Wasm worker '{name}' in {targetDir}.");
         return 0;
     }
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,12 +11,27 @@ using Microsoft.Extensions.Primitives;
 namespace Kite.Server.HttpModules;
 
 /// <summary>
-/// Edge authentication module validating Anonymous access, API Keys (<c>X-API-Key</c>),
-/// HTTP Basic credentials (SHA-256 or constant-time digest), and JWT Bearer tokens (<c>HS256</c>/<c>RS256</c>)
-/// directly in the Kestrel pipeline.
+/// Edge authentication module validating Anonymous access, API Keys (<c>X-API-Key</c>) with optional
+/// per-key rate-limit tiers, HTTP Basic credentials (SHA-256 or constant-time digest),
+/// and JWT Bearer tokens (<c>HS256</c>/<c>RS256</c>/<c>ES256</c>/<c>ES384</c>, including inline or remote JWKS)
+/// plus external ForwardAuth / OIDC subrequests directly in the Kestrel pipeline.
 /// </summary>
 public static class EdgeAuthenticationModule
 {
+    public const string RateLimitedItemKey = "Kite.AuthTierRateLimitedRetryAfter";
+
+    private sealed class ApiKeyTierWindow
+    {
+        public readonly object Sync = new();
+        public readonly Queue<long> TimestampsMs = new();
+    }
+
+    private sealed record CachedJwksEntry(string Json, DateTimeOffset ExpiresUtc);
+
+    private static readonly ConcurrentDictionary<string, ApiKeyTierWindow> TierWindows = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, CachedJwksEntry> JwksCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void ResetRateLimitStateForTests() => TierWindows.Clear();
     public static bool Authenticate(
         HttpContext context,
         CompiledSiteFeatures compiled,
@@ -43,10 +59,33 @@ public static class EdgeAuthenticationModule
             return true;
         }
 
-        // 1. API Key check
+        // 1. API Key check (tiered quotas first, then flat allowlist)
         if (auth.ApiKeyEnabled && hasApiKeyHeader)
         {
             string presentedKey = apiKeyValues.ToString().Trim();
+            if (auth.ApiKeyTiers.TryGetValue(presentedKey, out ApiKeyTierConfig? tier))
+            {
+                if (!TryConsumeApiKeyTierQuota(presentedKey, tier, timeProvider, out int remaining, out int retryAfterSec))
+                {
+                    context.Items[RateLimitedItemKey] = retryAfterSec;
+                    context.Response.Headers["X-Kite-Auth-Tier"] = tier.TierName;
+                    context.Response.Headers["X-RateLimit-Limit"] = tier.PermitLimit.ToString();
+                    context.Response.Headers["X-RateLimit-Remaining"] = "0";
+                    context.Response.Headers["Retry-After"] = retryAfterSec.ToString();
+                    failureDetail = $"API key tier '{tier.TierName}' rate limit exceeded ({tier.PermitLimit} req/{tier.WindowSeconds}s).";
+                    return false;
+                }
+
+                authenticatedPrincipal = string.IsNullOrWhiteSpace(tier.PrincipalName) ? tier.TierName : tier.PrincipalName;
+                context.Request.Headers["X-Kite-Auth-Scheme"] = "ApiKey";
+                context.Request.Headers["X-Kite-Auth-Principal"] = authenticatedPrincipal;
+                context.Request.Headers["X-Kite-Auth-Tier"] = tier.TierName;
+                context.Response.Headers["X-Kite-Auth-Tier"] = tier.TierName;
+                context.Response.Headers["X-RateLimit-Limit"] = tier.PermitLimit.ToString();
+                context.Response.Headers["X-RateLimit-Remaining"] = remaining.ToString();
+                return true;
+            }
+
             if (compiled.AllowedApiKeys.Contains(presentedKey))
             {
                 authenticatedPrincipal = "ApiKeyClient";
@@ -205,9 +244,52 @@ public static class EdgeAuthenticationModule
             return false;
         }
 
-        // Verify cryptographic signature
+        // Parse JWT header first so JWKS kid / algorithm selection works cleanly
+        string? headerAlg = null;
+        string? headerKid = null;
+        try
+        {
+            byte[] headerBytes = DecodeBase64Url(headerSeg);
+            using JsonDocument headerDoc = JsonDocument.Parse(headerBytes);
+            if (headerDoc.RootElement.TryGetProperty("alg", out JsonElement algEl))
+            {
+                headerAlg = algEl.GetString();
+            }
+            if (headerDoc.RootElement.TryGetProperty("kid", out JsonElement kidEl))
+            {
+                headerKid = kidEl.GetString();
+            }
+        }
+        catch
+        {
+            error = "Malformed JWT header JSON.";
+            return false;
+        }
+
+        string effectiveAlg = string.IsNullOrWhiteSpace(headerAlg) ? auth.JwtSigningAlgorithm : headerAlg;
+        bool hasJwks = !string.IsNullOrWhiteSpace(auth.JwtJwksJson) || !string.IsNullOrWhiteSpace(auth.JwtJwksUrl);
+
+        if (!hasJwks &&
+            !string.IsNullOrWhiteSpace(headerAlg) &&
+            !string.Equals(headerAlg, auth.JwtSigningAlgorithm, StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"JWT 'alg' ({headerAlg}) does not match configured '{auth.JwtSigningAlgorithm}'.";
+            return false;
+        }
+
+        // Verify cryptographic signature (JWKS RS256/ES256/ES384 or static RS256/HS256)
         bool sigValid = false;
-        if (string.Equals(auth.JwtSigningAlgorithm, "RS256", StringComparison.OrdinalIgnoreCase))
+        if (hasJwks)
+        {
+            string? jwksJson = ResolveJwksJson(auth, timeProvider);
+            if (string.IsNullOrWhiteSpace(jwksJson))
+            {
+                error = "JWKS key set could not be loaded.";
+                return false;
+            }
+            sigValid = VerifyWithJwks(jwksJson, effectiveAlg, headerKid, signingInput, signatureBytes);
+        }
+        else if (string.Equals(auth.JwtSigningAlgorithm, "RS256", StringComparison.OrdinalIgnoreCase))
         {
             if (compiled.JwtRsaPublicKey is null)
             {
@@ -236,21 +318,9 @@ public static class EdgeAuthenticationModule
             return false;
         }
 
-        // Validate header alg + JSON payload claims
+        // Validate JSON payload claims
         try
         {
-            byte[] headerBytes = DecodeBase64Url(headerSeg);
-            using JsonDocument headerDoc = JsonDocument.Parse(headerBytes);
-            if (headerDoc.RootElement.TryGetProperty("alg", out JsonElement algEl))
-            {
-                string? alg = algEl.GetString();
-                if (!string.Equals(alg, auth.JwtSigningAlgorithm, StringComparison.OrdinalIgnoreCase))
-                {
-                    error = $"JWT 'alg' ({alg}) does not match configured '{auth.JwtSigningAlgorithm}'.";
-                    return false;
-                }
-            }
-
             byte[] payloadBytes = DecodeBase64Url(payloadSeg);
             using JsonDocument payloadDoc = JsonDocument.Parse(payloadBytes);
             JsonElement root = payloadDoc.RootElement;
@@ -326,6 +396,160 @@ public static class EdgeAuthenticationModule
             case 3: padded += "="; break;
         }
         return Convert.FromBase64String(padded);
+    }
+
+    private static bool TryConsumeApiKeyTierQuota(
+        string apiKey,
+        ApiKeyTierConfig tier,
+        TimeProvider timeProvider,
+        out int remaining,
+        out int retryAfterSeconds)
+    {
+        int limit = Math.Max(1, tier.PermitLimit);
+        int windowSec = Math.Max(1, tier.WindowSeconds);
+        long nowMs = timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        long cutoffMs = nowMs - (windowSec * 1000L);
+
+        ApiKeyTierWindow state = TierWindows.GetOrAdd(apiKey, static _ => new ApiKeyTierWindow());
+        lock (state.Sync)
+        {
+            while (state.TimestampsMs.Count > 0 && state.TimestampsMs.Peek() <= cutoffMs)
+            {
+                state.TimestampsMs.Dequeue();
+            }
+
+            if (state.TimestampsMs.Count >= limit)
+            {
+                long oldest = state.TimestampsMs.Peek();
+                long waitMs = Math.Max(1000, (oldest + (windowSec * 1000L)) - nowMs);
+                retryAfterSeconds = (int)Math.Ceiling(waitMs / 1000.0);
+                remaining = 0;
+                return false;
+            }
+
+            state.TimestampsMs.Enqueue(nowMs);
+            remaining = Math.Max(0, limit - state.TimestampsMs.Count);
+            retryAfterSeconds = 0;
+            return true;
+        }
+    }
+
+    private static string? ResolveJwksJson(AuthenticationConfig auth, TimeProvider timeProvider)
+    {
+        if (!string.IsNullOrWhiteSpace(auth.JwtJwksJson))
+        {
+            return auth.JwtJwksJson;
+        }
+        if (string.IsNullOrWhiteSpace(auth.JwtJwksUrl))
+        {
+            return null;
+        }
+
+        string url = auth.JwtJwksUrl.Trim();
+        DateTimeOffset now = timeProvider.GetUtcNow();
+        if (JwksCache.TryGetValue(url, out CachedJwksEntry? cached) && cached.ExpiresUtc > now)
+        {
+            return cached.Json;
+        }
+
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            string fetched = ForwardAuthHttpClient.GetStringAsync(url, cts.Token).GetAwaiter().GetResult();
+            int ttl = Math.Clamp(auth.JwtJwksCacheTtlSeconds, 5, 86_400);
+            JwksCache[url] = new CachedJwksEntry(fetched, now.AddSeconds(ttl));
+            return fetched;
+        }
+        catch
+        {
+            return cached?.Json;
+        }
+    }
+
+    private static bool VerifyWithJwks(
+        string jwksJson,
+        string alg,
+        string? kid,
+        byte[] signingInput,
+        byte[] signatureBytes)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(jwksJson);
+            if (!doc.RootElement.TryGetProperty("keys", out JsonElement keysEl) || keysEl.ValueKind != JsonValueKind.Array)
+            {
+                return false;
+            }
+
+            foreach (JsonElement jwk in keysEl.EnumerateArray())
+            {
+                if (!string.IsNullOrEmpty(kid) &&
+                    jwk.TryGetProperty("kid", out JsonElement jwkKid) &&
+                    !string.Equals(jwkKid.GetString(), kid, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                string? kty = jwk.TryGetProperty("kty", out JsonElement ktyEl) ? ktyEl.GetString() : null;
+                if (string.Equals(kty, "RSA", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(alg, "RS256", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (jwk.TryGetProperty("n", out JsonElement nEl) && jwk.TryGetProperty("e", out JsonElement eEl))
+                    {
+                        using var rsa = RSA.Create();
+                        rsa.ImportParameters(new RSAParameters
+                        {
+                            Modulus = DecodeBase64Url(nEl.GetString()!),
+                            Exponent = DecodeBase64Url(eEl.GetString()!)
+                        });
+                        if (rsa.VerifyData(signingInput, signatureBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                else if (string.Equals(kty, "EC", StringComparison.OrdinalIgnoreCase) &&
+                         (string.Equals(alg, "ES256", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(alg, "ES384", StringComparison.OrdinalIgnoreCase)))
+                {
+                    string? crv = jwk.TryGetProperty("crv", out JsonElement crvEl) ? crvEl.GetString() : null;
+                    ECCurve? curve = (alg.ToUpperInvariant(), crv) switch
+                    {
+                        ("ES256", "P-256") => ECCurve.NamedCurves.nistP256,
+                        ("ES384", "P-384") => ECCurve.NamedCurves.nistP384,
+                        _ => null
+                    };
+                    HashAlgorithmName hashAlg = alg.Equals("ES384", StringComparison.OrdinalIgnoreCase)
+                        ? HashAlgorithmName.SHA384
+                        : HashAlgorithmName.SHA256;
+
+                    if (curve.HasValue &&
+                        jwk.TryGetProperty("x", out JsonElement xEl) &&
+                        jwk.TryGetProperty("y", out JsonElement yEl))
+                    {
+                        using var ecdsa = ECDsa.Create(new ECParameters
+                        {
+                            Curve = curve.Value,
+                            Q = new ECPoint
+                            {
+                                X = DecodeBase64Url(xEl.GetString()!),
+                                Y = DecodeBase64Url(yEl.GetString()!)
+                            }
+                        });
+                        if (ecdsa.VerifyData(signingInput, signatureBytes, hashAlg, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static string EncodeBase64Url(ReadOnlySpan<byte> bytes) =>

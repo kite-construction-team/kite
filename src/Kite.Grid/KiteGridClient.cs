@@ -281,6 +281,46 @@ public sealed class KiteGridClient : IDisposable
             ?? throw new InvalidOperationException("Coordinator returned an empty module metadata response.");
     }
 
+    public async Task<GridMapResponse> MapAsync(
+        string workerSlug,
+        IEnumerable<GridHttpRequest> items,
+        string? preferredRegion = null,
+        int maxParallelism = 16,
+        CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(workerSlug);
+        ArgumentNullException.ThrowIfNull(items);
+
+        var payload = new GridMapRequest
+        {
+            Items = items.ToList(),
+            PreferredRegion = preferredRegion,
+            MaxParallelism = maxParallelism
+        };
+
+        string url = $"{_baseUrl}/__kite/grid/map/{Uri.EscapeDataString(workerSlug.Trim().Trim('/'))}";
+        byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(payload, GridJsonContext.Default.GridMapRequest);
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
+        {
+            Content = new ByteArrayContent(jsonBytes)
+        };
+        req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        if (_joinToken is not null)
+        {
+            req.Headers.Add("X-Kite-Grid-Token", _joinToken);
+        }
+
+        using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"Kite Grid map failed ({(int)resp.StatusCode}): {body}");
+        }
+
+        return JsonSerializer.Deserialize(body, GridJsonContext.Default.GridMapResponse)
+            ?? throw new InvalidOperationException("Coordinator returned an empty map response.");
+    }
+
     public async Task<GridCoordinatorStatus> GetStatusAsync(CancellationToken ct = default)
     {
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{_baseUrl}/__kite/grid/status");

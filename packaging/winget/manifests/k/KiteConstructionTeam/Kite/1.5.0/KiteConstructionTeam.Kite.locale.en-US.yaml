@@ -1,0 +1,32 @@
+# Created following the Winget 1.9.0 manifest schema
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: KiteConstructionTeam.Kite
+PackageVersion: 1.5.0
+PackageLocale: en-US
+Publisher: Kite Construction Team
+PublisherUrl: https://github.com/kite-construction-team/kite
+PublisherSupportUrl: https://github.com/kite-construction-team/kite/issues
+PackageName: Kite Edge Server
+PackageUrl: https://github.com/kite-construction-team/kite
+License: MIT
+LicenseUrl: https://github.com/kite-construction-team/kite/blob/main/LICENSE
+ShortDescription: High-throughput .NET 10 edge web server, reverse proxy, TLS/ACME gateway, and post-quantum distributed Wasm compute host.
+Description: |-
+  Kite is a .NET 10 HTTP/1.1, HTTP/2, HTTP/3 (QUIC), TLS/ACME, L4 SNI proxy, API gateway, polyglot process manager, and opt-in Kite Grid distributed Wasmtime compute host.
+  Includes CNSA 2.0 hybrid post-quantum cryptography (ECDSA-P384 + ML-DSA-87 signing, ECDH-P384 + ML-KEM-1024 + AES-256-GCM transport), multi-node map-reduce fan-out, Rust/Go/TS/C# worker SDKs, JWKS + tiered API key quotas, Studio Grid & OpenTelemetry Trace Waterfall / 1-Click Replay views, and signed `kite upgrade` self-updates.
+Moniker: kite
+Tags:
+  - web-server
+  - reverse-proxy
+  - api-gateway
+  - wasm
+  - post-quantum
+  - tls
+  - acme
+  - cli
+  - dotnet
+  - kestrel
+ReleaseNotesUrl: https://github.com/kite-construction-team/kite/releases/tag/v1.5.0
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

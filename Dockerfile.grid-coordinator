@@ -1,0 +1,29 @@
+# Multi-stage Dockerfile for self-hosting a Kite Grid Coordinator
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+COPY Kite.slnx Directory.Build.props ./
+COPY src/Kite.Core/Kite.Core.csproj src/Kite.Core/
+COPY src/Kite.Grid/Kite.Grid.csproj src/Kite.Grid/
+COPY src/Kite.Worker/Kite.Worker.csproj src/Kite.Worker/
+COPY src/Kite.Server/Kite.Server.csproj src/Kite.Server/
+COPY src/Kite.Management.Core/Kite.Management.Core.csproj src/Kite.Management.Core/
+COPY src/Kite.Management.Web/Kite.Management.Web.csproj src/Kite.Management.Web/
+COPY src/Kite.Cli/Kite.Cli.csproj src/Kite.Cli/
+RUN dotnet restore src/Kite.Cli/Kite.Cli.csproj
+
+COPY src/ src/
+RUN dotnet publish src/Kite.Cli/Kite.Cli.csproj -c Release -o /app --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+COPY --from=build /app ./
+
+ENV KITE_HOME=/data/kite-grid
+ENV KITE_GRID_PORT=8480
+ENV KITE_GRID_TOKEN=""
+ENV KITE_GRID_JOB_TIMEOUT_MS=15000
+
+VOLUME ["/data/kite-grid"]
+EXPOSE 8480
+
+ENTRYPOINT ["/bin/sh", "-c", "exec dotnet /app/kite.dll grid coordinator --host 0.0.0.0 --port ${KITE_GRID_PORT} --home ${KITE_HOME} --job-timeout-ms ${KITE_GRID_JOB_TIMEOUT_MS} ${KITE_GRID_TOKEN:+--token \"$KITE_GRID_TOKEN\"}"]

@@ -1,0 +1,9 @@
+{
+  "name": "@kite/grid-worker",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "index.mjs",
+  "types": "index.d.ts",
+  "license": "MIT",
+  "description": "Zero-dependency TypeScript/JavaScript SDK for writing Kite Grid WebAssembly HTTP workers (Javy / QuickJS / WASI)."
+}

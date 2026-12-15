@@ -25,6 +25,7 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
     private Task? _loopTask;
     private volatile bool _connected;
     private volatile bool _pausedForLocalLoad;
+    private volatile string? _activeCoordinatorUrl;
     private int _activeJobs;
     private long _totalJobsServed;
     private long _totalJobsFailed;
@@ -58,6 +59,7 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
         NodeId = _nodeId,
         Region = string.IsNullOrWhiteSpace(_config.Region) ? "default" : _config.Region,
         CoordinatorUrl = _config.CoordinatorUrl,
+        ActiveCoordinatorUrl = _activeCoordinatorUrl ?? _config.CoordinatorUrl,
         ActiveJobs = Volatile.Read(ref _activeJobs),
         MaxConcurrentJobs = Math.Clamp(_config.MaxConcurrentJobs, 1, 64),
         TotalJobsServed = Interlocked.Read(ref _totalJobsServed),
@@ -149,11 +151,19 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
     private async Task RunConnectionLoopAsync(CancellationToken ct)
     {
         int backoffMs = 500;
+        int coordinatorIndex = 0;
         while (!ct.IsCancellationRequested)
         {
+            List<string> candidates = GetCoordinatorCandidates(_config);
+            if (candidates.Count == 0)
+            {
+                break;
+            }
+
+            string targetUrl = candidates[coordinatorIndex % candidates.Count];
             try
             {
-                await ConnectAndServeOnceAsync(ct).ConfigureAwait(false);
+                await ConnectAndServeOnceAsync(targetUrl, ct).ConfigureAwait(false);
                 backoffMs = 500;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -162,33 +172,64 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                _lastError = ex.Message;
+                _lastError = $"{targetUrl}: {ex.Message}";
                 _connected = false;
+                _activeCoordinatorUrl = null;
                 await WriteStatusFileAsync(CancellationToken.None).ConfigureAwait(false);
+
+                coordinatorIndex++;
+                int delayMs = candidates.Count > 1 && (coordinatorIndex % candidates.Count) != 0
+                    ? 150
+                    : backoffMs;
                 try
                 {
-                    await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
                     break;
                 }
-                backoffMs = Math.Min(backoffMs * 2, 15_000);
+                if (coordinatorIndex % candidates.Count == 0)
+                {
+                    backoffMs = Math.Min(backoffMs * 2, 15_000);
+                }
             }
         }
 
         _connected = false;
+        _activeCoordinatorUrl = null;
     }
 
-    private async Task ConnectAndServeOnceAsync(CancellationToken ct)
+    private static List<string> GetCoordinatorCandidates(GridConfig cfg)
+    {
+        var list = new List<string>();
+        if (!string.IsNullOrWhiteSpace(cfg.CoordinatorUrl))
+        {
+            list.Add(cfg.CoordinatorUrl.Trim());
+        }
+        if (cfg.FallbackCoordinatorUrls is { Count: > 0 })
+        {
+            foreach (string fb in cfg.FallbackCoordinatorUrls)
+            {
+                if (!string.IsNullOrWhiteSpace(fb) &&
+                    !list.Any(u => u.Equals(fb.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    list.Add(fb.Trim());
+                }
+            }
+        }
+        return list;
+    }
+
+    private async Task ConnectAndServeOnceAsync(string coordinatorUrl, CancellationToken ct)
     {
         GridConfig cfg = _config;
-        if (string.IsNullOrWhiteSpace(cfg.CoordinatorUrl))
+        if (string.IsNullOrWhiteSpace(coordinatorUrl))
         {
             return;
         }
 
-        Uri wsUri = NormalizeWebSocketUri(cfg.CoordinatorUrl);
+        Uri wsUri = NormalizeWebSocketUri(coordinatorUrl);
         using var ws = new ClientWebSocket();
         if (!string.IsNullOrWhiteSpace(cfg.JoinToken))
         {
@@ -203,6 +244,13 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
         _pausedForLocalLoad = cfg.PauseAboveLocalRps > 0 && localRps > cfg.PauseAboveLocalRps;
 
         using GridKemClientHandshake handshake = GridCrypto.BeginClientHandshake();
+        string? nodeIdentitySig = null;
+        string? nodeIdentityPub = null;
+        if (!string.IsNullOrWhiteSpace(cfg.NodeIdentityPrivateKeyPem))
+        {
+            (nodeIdentitySig, nodeIdentityPub) = GridCrypto.SignNodeIdentity(_nodeId, handshake.ClientNonceBase64, cfg.NodeIdentityPrivateKeyPem);
+        }
+
         await KiteGridCoordinator.SendWireMessageAsync(ws, new GridWireMessage
         {
             Type = "hello",
@@ -216,7 +264,9 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
             KemSuite = handshake.Suite,
             KemEcdhPublicKeyBase64 = handshake.EcdhPublicKeyBase64,
             KemMlKemPublicKeyBase64 = handshake.MlKemPublicKeyBase64,
-            KemNonceBase64 = handshake.ClientNonceBase64
+            KemNonceBase64 = handshake.ClientNonceBase64,
+            NodeIdentityPublicKeyBase64 = nodeIdentityPub,
+            NodeIdentitySignatureBase64 = nodeIdentitySig
         }, ct).ConfigureAwait(false);
 
         GridWireMessage? helloAck = await KiteGridCoordinator.ReceiveWireMessageAsync(ws, ct).ConfigureAwait(false);
@@ -230,6 +280,7 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
         }
 
         using GridHybridSession session = handshake.Complete(_nodeId, helloAck);
+        _activeCoordinatorUrl = coordinatorUrl;
 
         async Task SendSealedAsync(GridWireMessage msg, CancellationToken token)
         {
@@ -350,7 +401,7 @@ public sealed class KiteGridNodeAgent : IAsyncDisposable
                 MaxResponseBytes: cfg.MaxResponseBytes,
                 MaxModuleCacheMb: cfg.MaxModuleCacheMb);
 
-            GridExecutionResult exec = _runtime.ExecuteHttp(sha, job.Request ?? new GridHttpRequest(), limits);
+            GridExecutionResult exec = _runtime.ExecuteHttp(sha, job.Request ?? new GridHttpRequest(), limits, cfg.Capabilities);
             Interlocked.Add(ref _totalFuelConsumed, (long)Math.Min(exec.FuelConsumed, (ulong)long.MaxValue));
             if (exec.Succeeded)
             {

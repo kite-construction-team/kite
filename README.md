@@ -30,20 +30,20 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 Release archives are self-contained and bundle both **`kite`** (the CLI) and **`kite-server`** (`Kite.Server`). You do not need a `.NET 10` runtime installed on the target machine.
 
 ### Windows
-- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.4.0)):
+- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.5.0)):
   ```powershell
   winget install KiteConstructionTeam.Kite
   ```
 - **Portable `.zip` archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
-  Download `kite-v1.4.0-win-x64.zip` (or `kite-v1.4.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
+  Download `kite-v1.5.0-win-x64.zip` (or `kite-v1.5.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
 
 ### macOS
 - **Release archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
   ```bash
   # Apple Silicon (swap osx-arm64 for osx-x64 on Intel Macs)
-  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.4.0/kite-v1.4.0-osx-arm64.tar.gz
+  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.5.0/kite-v1.5.0-osx-arm64.tar.gz
   mkdir -p ~/.local/share/kite/app ~/.local/bin
-  tar -xzf kite-v1.4.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
+  tar -xzf kite-v1.5.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
   ln -sf ~/.local/share/kite/app/kite ~/.local/bin/kite
   ln -sf ~/.local/share/kite/app/Kite.Server ~/.local/bin/kite-server
   ```
@@ -988,9 +988,23 @@ X-Kite-Grid-Duration-Ms: 1.42
 X-Kite-Grid-Fuel: 18420
 ```
 
-**7. Inspect local telemetry or opt back out anytime**
+**7. Multi-node fan-out (`kite grid map`), Docker Coordinator, Studio UI & opt-out**
 
 ```bash
+# Scaffold a new worker in Rust, Go, or TypeScript/JS
+kite grid new my-worker --lang rust
+
+# Fan out a batch of requests across all connected nodes (map-reduce)
+kite grid map hello --inputs ./batch.json --coordinator http://127.0.0.1:8480 --token "my-grid-secret"
+
+# Or run the Coordinator via Docker Compose in one command:
+KITE_GRID_TOKEN="my-grid-secret" docker compose -f compose.grid.yaml up -d
+
+# Manage Grid opt-in, live fuel/jobs, OpenTelemetry Trace Waterfall, and 1-Click Replay in Studio:
+#   /?scope=grid    -> Kite Grid Compute panel
+#   /?scope=traces  -> Live Request Inspector, Trace Waterfall & Replay
+
+# Inspect local telemetry or opt back out anytime
 kite grid status --home ./node-eu-1
 kite grid disable --home ./node-eu-1
 ```
@@ -1024,7 +1038,8 @@ kite grid disable --home ./node-eu-1
 | `kite rollback <snapshotId> [--home <path>]` | Atomically restore a previous config snapshot |
 | `kite deploy --site <id> [--path <dir>] [--swap] [--home <path>]` | Stage and swap Blue/Green deployment directories |
 | `kite import --format <nginx\|caddy\|iis> --file <path> [--apply] [--home <path>]` | Convert Nginx, Caddy, or IIS configs into `KITE_HOME` |
-| `kite grid <enable\|disable\|status\|coordinator\|deploy\|nodes\|test\|keygen>` | Opt-in distributed sandboxed Wasm HTTP compute coordinator, contributor controls, signing, and local sandbox runner |
+| `kite grid <enable\|disable\|status\|coordinator\|deploy\|map\|new\|nodes\|test\|keygen>` | Opt-in distributed sandboxed Wasm HTTP compute coordinator, map-reduce fan-out, worker scaffolding, post-quantum signing, and local sandbox runner |
+| `kite upgrade [--version <latest\|x.y.z>] [--check] [--from-archive <zip>] [--verify-key <pub>] [--restart-service]` | Verify (SHA-256 + `ECDSA-P384 + ML-DSA-87`) and atomically swap Kite binaries with rollback |
 
 ### Quick Triage Checklist
 1. **Edited a JSON file and nothing happened?** Run `kite paths` (or check the `KITE_HOME:` path in Studio's footer) to make sure you edited the directory the server is actually watching.

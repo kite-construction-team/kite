@@ -45,6 +45,7 @@ public sealed class FrebTraceScope : IResettable
     }
 
     public void CaptureException(Exception ex) => CapturedException = ex;
+    public IReadOnlyList<FrebStageTiming> SnapshotStages() => _stages;
 
     public bool ShouldEmitTrace(CompiledSiteFeatures compiled, int statusCode, double totalDurationMs)
     {

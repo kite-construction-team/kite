@@ -143,6 +143,21 @@ public sealed class UpstreamClusterManager : IDisposable
                 return true;
             }
 
+            // Emit sticky session affinity cookie when cookie-based affinity is configured and not yet set
+            string? stickyCookieName = cluster.GetStickyCookieName();
+            if (stickyCookieName is not null && !context.Response.HasStarted &&
+                (!context.Request.Cookies.TryGetValue(stickyCookieName, out string? existingCookie) ||
+                 !string.Equals(existingCookie, dest.Config.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                context.Response.Cookies.Append(stickyCookieName, dest.Config.Id, new CookieOptions
+                {
+                    Path = "/",
+                    HttpOnly = true,
+                    SameSite = SameSiteMode.Lax,
+                    IsEssential = true
+                });
+            }
+
             Interlocked.Increment(ref dest.ActiveRequests);
             Interlocked.Increment(ref dest.TotalRequests);
             try
@@ -452,6 +467,22 @@ public sealed class UpstreamClusterManager : IDisposable
                 return all[healthyIndices[0]];
             }
 
+            // Direct destination pinning when a sticky affinity cookie matches a healthy destination ID
+            string? cookieName = GetStickyCookieName();
+            if (cookieName is not null &&
+                context.Request.Cookies.TryGetValue(cookieName, out string? pinnedId) &&
+                !string.IsNullOrWhiteSpace(pinnedId))
+            {
+                for (int i = 0; i < healthyCount; i++)
+                {
+                    ManagedDestination cand = all[healthyIndices[i]];
+                    if (string.Equals(cand.Config.Id, pinnedId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return cand;
+                    }
+                }
+            }
+
             switch (Config.LoadBalancingPolicy)
             {
                 case LoadBalancingPolicy.ConsistentHash:
@@ -514,6 +545,25 @@ public sealed class UpstreamClusterManager : IDisposable
             }
 
             return context.Connection.RemoteIpAddress?.ToString() ?? "127.0.0.1";
+        }
+
+        public string? GetStickyCookieName()
+        {
+            if (string.IsNullOrWhiteSpace(Config.StickyHeaderOrCookie))
+            {
+                return null;
+            }
+            string raw = Config.StickyHeaderOrCookie.Trim();
+            if (raw.StartsWith("cookie:", StringComparison.OrdinalIgnoreCase))
+            {
+                return raw["cookie:".Length..].Trim();
+            }
+            // If it doesn't look like an X- header and contains no colon, treat as cookie affinity name when policy isn't header-only
+            if (!raw.StartsWith("X-", StringComparison.OrdinalIgnoreCase) && !raw.Contains(':'))
+            {
+                return raw;
+            }
+            return null;
         }
 
         private static uint ComputeFnv1a(ReadOnlySpan<char> value)

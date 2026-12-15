@@ -17,7 +17,8 @@ public sealed record KiteGridCoordinatorOptions(
     string? JoinToken = null,
     string? StorageDirectory = null,
     int JobTimeoutMs = 5_000,
-    int MaxModuleSizeBytes = 16 * 1024 * 1024);
+    int MaxModuleSizeBytes = 16 * 1024 * 1024,
+    IReadOnlyCollection<string>? PinnedNodePublicKeys = null);
 
 /// <summary>
 /// Self-hostable Kite Grid Coordinator:
@@ -234,6 +235,14 @@ public sealed class KiteGridCoordinator : IAsyncDisposable
             return;
         }
 
+        if (path.StartsWith("/__kite/grid/map/", StringComparison.OrdinalIgnoreCase) &&
+            HttpMethods.IsPost(ctx.Request.Method))
+        {
+            string mapSlug = path["/__kite/grid/map/".Length..].Trim('/').ToLowerInvariant();
+            await HandleMapBatchAsync(ctx, mapSlug).ConfigureAwait(false);
+            return;
+        }
+
         if (path == "/" || path.Equals("/__kite/grid", StringComparison.OrdinalIgnoreCase))
         {
             await WriteStatusDashboardHtmlAsync(ctx).ConfigureAwait(false);
@@ -374,6 +383,19 @@ public sealed class KiteGridCoordinator : IAsyncDisposable
                         string nodeId = string.IsNullOrWhiteSpace(msg.NodeId)
                             ? $"node-{Guid.NewGuid():N}"[..13]
                             : msg.NodeId.Trim();
+
+                        if (_options.PinnedNodePublicKeys is { Count: > 0 } &&
+                            !GridCrypto.VerifyNodeIdentity(
+                                nodeId,
+                                msg.KemNonceBase64,
+                                msg.NodeIdentitySignatureBase64,
+                                msg.NodeIdentityPublicKeyBase64,
+                                _options.PinnedNodePublicKeys))
+                        {
+                            await SendWireMessageAsync(ws, new GridWireMessage { Type = "error", Error = "Contributor node PQC identity signature failed pinned allowlist verification." }, ctx.RequestAborted).ConfigureAwait(false);
+                            await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Untrusted node identity", ctx.RequestAborted).ConfigureAwait(false);
+                            return;
+                        }
 
                         GridWireMessage helloAck;
                         GridHybridSession session;
@@ -561,7 +583,7 @@ public sealed class KiteGridCoordinator : IAsyncDisposable
             await SendWireMessageAsync(chosen, jobMsg, ctx.RequestAborted).ConfigureAwait(false);
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
-            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(_options.JobTimeoutMs, 250, 60_000)));
+            timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(_options.JobTimeoutMs, 250, 600_000)));
             GridWireMessage result = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
 
             if (!string.IsNullOrWhiteSpace(result.Error) && result.Response is null)
@@ -613,9 +635,157 @@ public sealed class KiteGridCoordinator : IAsyncDisposable
         }
     }
 
-    private ConnectedNode? SelectBestNode(string moduleSha256, string? preferredRegion)
+    private async Task HandleMapBatchAsync(HttpContext ctx, string slug)
     {
-        ConnectedNode? best = null;
+        if (!IsAuthorizedRequest(ctx))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        if (!_slugToSha.TryGetValue(slug, out string? sha) || !_modulesBySha.TryGetValue(sha, out StoredModule? mod))
+        {
+            ctx.Response.StatusCode = StatusCodes.Status404NotFound;
+            await ctx.Response.WriteAsync($"No Kite Grid Wasm worker deployed at '/{slug}'.", ctx.RequestAborted).ConfigureAwait(false);
+            return;
+        }
+
+        GridMapRequest? batchReq;
+        try
+        {
+            batchReq = await JsonSerializer.DeserializeAsync(ctx.Request.Body, GridJsonContext.Default.GridMapRequest, ctx.RequestAborted).ConfigureAwait(false);
+        }
+        catch
+        {
+            ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await ctx.Response.WriteAsync("Invalid GridMapRequest JSON payload.", ctx.RequestAborted).ConfigureAwait(false);
+            return;
+        }
+
+        if (batchReq is null || batchReq.Items.Count == 0)
+        {
+            ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await ctx.Response.WriteAsync("GridMapRequest must contain at least one item.", ctx.RequestAborted).ConfigureAwait(false);
+            return;
+        }
+
+        long batchStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        int maxParallel = Math.Clamp(batchReq.MaxParallelism, 1, 64);
+        using var gate = new SemaphoreSlim(maxParallel, maxParallel);
+        var results = new GridMapItemResult[batchReq.Items.Count];
+        int rrCursor = 0;
+
+        Task[] tasks = new Task[batchReq.Items.Count];
+        for (int i = 0; i < batchReq.Items.Count; i++)
+        {
+            int idx = i;
+            GridHttpRequest itemReq = batchReq.Items[idx];
+            tasks[idx] = Task.Run(async () =>
+            {
+                await gate.WaitAsync(ctx.RequestAborted).ConfigureAwait(false);
+                try
+                {
+                    int rr = Interlocked.Increment(ref rrCursor);
+                    ConnectedNode? chosen = SelectBestNode(sha, batchReq.PreferredRegion, rr);
+                    if (chosen is null)
+                    {
+                        results[idx] = new GridMapItemResult
+                        {
+                            Index = idx,
+                            Error = "No available contributor nodes."
+                        };
+                        return;
+                    }
+
+                    string jobId = Guid.NewGuid().ToString("N");
+                    var tcs = new TaskCompletionSource<GridWireMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _pendingJobs[jobId] = tcs;
+                    Interlocked.Increment(ref _totalDispatchedJobs);
+                    lock (chosen.Sync) { chosen.Info.ActiveJobs++; }
+
+                    try
+                    {
+                        await SendWireMessageAsync(chosen, new GridWireMessage
+                        {
+                            Type = "job",
+                            JobId = jobId,
+                            ModuleSlug = slug,
+                            ModuleSha256 = mod.Info.Sha256,
+                            SignatureBase64 = mod.Info.SignatureBase64,
+                            PublicKeyBase64 = mod.Info.PublicKeyBase64,
+                            Request = itemReq
+                        }, ctx.RequestAborted).ConfigureAwait(false);
+
+                        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+                        timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Clamp(_options.JobTimeoutMs, 250, 600_000)));
+                        GridWireMessage res = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+
+                        results[idx] = new GridMapItemResult
+                        {
+                            Index = idx,
+                            NodeId = chosen.NodeId,
+                            Region = chosen.Info.Region,
+                            Response = res.Response,
+                            FuelConsumed = res.FuelConsumed,
+                            DurationMs = res.DurationMs,
+                            Error = res.Error
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref _totalFailedJobs);
+                        results[idx] = new GridMapItemResult
+                        {
+                            Index = idx,
+                            NodeId = chosen.NodeId,
+                            Region = chosen.Info.Region,
+                            Error = ex.Message
+                        };
+                    }
+                    finally
+                    {
+                        _pendingJobs.TryRemove(jobId, out _);
+                        lock (chosen.Sync) { chosen.Info.ActiveJobs = Math.Max(0, chosen.Info.ActiveJobs - 1); }
+                    }
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            }, ctx.RequestAborted);
+        }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+
+        ulong totalFuel = 0;
+        int ok = 0;
+        int fail = 0;
+        foreach (GridMapItemResult r in results)
+        {
+            totalFuel += r.FuelConsumed;
+            if (r.Succeeded) ok++;
+            else fail++;
+        }
+
+        var mapResp = new GridMapResponse
+        {
+            Slug = slug,
+            TotalItems = results.Length,
+            SucceededCount = ok,
+            FailedCount = fail,
+            TotalFuelConsumed = totalFuel,
+            TotalDurationMs = Math.Round(System.Diagnostics.Stopwatch.GetElapsedTime(batchStart).TotalMilliseconds, 3),
+            Results = [.. results]
+        };
+
+        ctx.Response.StatusCode = StatusCodes.Status200OK;
+        ctx.Response.ContentType = "application/json; charset=utf-8";
+        await JsonSerializer.SerializeAsync(ctx.Response.Body, mapResp, GridJsonContext.Default.GridMapResponse, ctx.RequestAborted).ConfigureAwait(false);
+    }
+
+    private ConnectedNode? SelectBestNode(string moduleSha256, string? preferredRegion, int roundRobinSeed = 0)
+    {
+        List<ConnectedNode> candidates = [];
         int bestScore = int.MaxValue;
 
         foreach (ConnectedNode node in _nodes.Values)
@@ -647,12 +817,21 @@ public sealed class KiteGridCoordinator : IAsyncDisposable
                 if (score < bestScore)
                 {
                     bestScore = score;
-                    best = node;
+                    candidates.Clear();
+                    candidates.Add(node);
+                }
+                else if (score == bestScore)
+                {
+                    candidates.Add(node);
                 }
             }
         }
 
-        return best;
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+        return candidates[Math.Abs(roundRobinSeed) % candidates.Count];
     }
 
     private async Task WriteStatusDashboardHtmlAsync(HttpContext ctx)

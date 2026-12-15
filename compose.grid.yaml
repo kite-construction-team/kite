@@ -1,0 +1,19 @@
+services:
+  kite-grid-coordinator:
+    build:
+      context: .
+      dockerfile: Dockerfile.grid-coordinator
+    image: kite-grid-coordinator:1.5.0
+    restart: unless-stopped
+    ports:
+      - "8480:8480"
+    environment:
+      KITE_HOME: /data/kite-grid
+      KITE_GRID_PORT: "8480"
+      KITE_GRID_TOKEN: "${KITE_GRID_TOKEN:-change-me-grid-secret}"
+      KITE_GRID_JOB_TIMEOUT_MS: "15000"
+    volumes:
+      - kite_grid_data:/data/kite-grid
+
+volumes:
+  kite_grid_data:

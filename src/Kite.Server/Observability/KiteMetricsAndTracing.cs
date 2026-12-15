@@ -148,6 +148,24 @@ public static class KiteMetricsAndTracing
             sb.AppendLine("# TYPE kite_bytes_received_total counter");
             sb.Append("kite_bytes_received_total ").Append(pipeline.TotalBytesReceived.ToString(CultureInfo.InvariantCulture)).Append('\n');
 
+            (long h1, long h2, long h3) = pipeline.GetProtocolRequestCounts();
+            sb.AppendLine("# HELP kite_requests_by_protocol_total Total HTTP requests by protocol version (HTTP/1.1, HTTP/2, HTTP/3).");
+            sb.AppendLine("# TYPE kite_requests_by_protocol_total counter");
+            sb.Append("kite_requests_by_protocol_total{protocol=\"HTTP/1.1\"} ").Append(h1.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("kite_requests_by_protocol_total{protocol=\"HTTP/2\"} ").Append(h2.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("kite_requests_by_protocol_total{protocol=\"HTTP/3\"} ").Append(h3.ToString(CultureInfo.InvariantCulture)).Append('\n');
+
+            if (routeTable is not null)
+            {
+                HttpTransportConfig tr = routeTable.ServerConfig.Transport;
+                sb.AppendLine("# HELP kite_http3_enabled Whether HTTP/3 (QUIC) is enabled on this server (1=enabled, 0=disabled).");
+                sb.AppendLine("# TYPE kite_http3_enabled gauge");
+                sb.Append("kite_http3_enabled ").Append(tr.EnableHttp3 ? "1" : "0").Append('\n');
+                sb.AppendLine("# HELP kite_quic_0rtt_enabled Whether QUIC 0-RTT Early Data is enabled (1=enabled, 0=disabled).");
+                sb.AppendLine("# TYPE kite_quic_0rtt_enabled gauge");
+                sb.Append("kite_quic_0rtt_enabled ").Append(tr.EnableHttp3 && tr.EnableQuicZeroRtt ? "1" : "0").Append('\n');
+            }
+
             sb.AppendLine("# HELP kite_managed_heap_bytes Current managed GC heap size in bytes.");
             sb.AppendLine("# TYPE kite_managed_heap_bytes gauge");
             sb.Append("kite_managed_heap_bytes ").Append(GC.GetTotalMemory(false).ToString(CultureInfo.InvariantCulture)).Append('\n');

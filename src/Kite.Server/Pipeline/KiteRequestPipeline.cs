@@ -153,6 +153,9 @@ public sealed class KiteRequestPipeline : IDisposable
         public long Status4xx;
         public long Status5xx;
         public long BytesReceived;
+        public long Http1Requests;
+        public long Http2Requests;
+        public long Http3Requests;
         public string? LastValidatedHost;
         public string? LastSiteId;
         public SiteRuntimeTelemetry? LastSite;
@@ -188,6 +191,8 @@ public sealed class KiteRequestPipeline : IDisposable
         ConnectTimeout = TimeSpan.FromSeconds(5)
     });
     private readonly LatencyRingTracker _globalLatency = new();
+    private readonly RequestTraceEntry?[] _recentTraces = new RequestTraceEntry?[120];
+    private long _recentTraceSeq;
 
     private long _totalBytesSent;
     private long _lastInterval2xx;
@@ -242,6 +247,37 @@ public sealed class KiteRequestPipeline : IDisposable
     }
 
     public long TotalBytesSent => Interlocked.Read(ref _totalBytesSent);
+
+    public (long Http1, long Http2, long Http3) GetProtocolRequestCounts()
+    {
+        long h1 = 0, h2 = 0, h3 = 0;
+        foreach (ThreadTelemetrySlot slot in _threadTelemetry.Values)
+        {
+            h1 += Volatile.Read(ref slot.Http1Requests);
+            h2 += Volatile.Read(ref slot.Http2Requests);
+            h3 += Volatile.Read(ref slot.Http3Requests);
+        }
+        return (h1, h2, h3);
+    }
+
+    public List<RequestTraceEntry> CaptureRecentTraces(int maxCount = 80)
+    {
+        long seq = Interlocked.Read(ref _recentTraceSeq);
+        int cap = _recentTraces.Length;
+        int take = (int)Math.Min(Math.Min(seq, cap), Math.Clamp(maxCount, 1, cap));
+        var list = new List<RequestTraceEntry>(take);
+        for (int i = 0; i < take; i++)
+        {
+            long idx = (seq - 1 - i) % cap;
+            if (idx < 0) idx += cap;
+            RequestTraceEntry? entry = Volatile.Read(ref _recentTraces[idx]);
+            if (entry is not null)
+            {
+                list.Add(entry);
+            }
+        }
+        return list;
+    }
 
     public long TotalBytesReceived
     {
@@ -1332,7 +1368,7 @@ public sealed class KiteRequestPipeline : IDisposable
             }
             frebScope?.RecordStage("UrlRewriteAndRouting");
 
-            // 7. Edge Authentication (Anonymous / JWT / API Key / Basic) + ForwardAuth (ext_authz)
+            // 7. Edge Authentication (Anonymous / JWT+JWKS / API Key+Tiers / Basic) + ForwardAuth (ext_authz)
             if ((flags & PipelineActiveModules.Authentication) != 0 &&
                 !EdgeAuthenticationModule.Authenticate(
                     context,
@@ -1342,6 +1378,20 @@ public sealed class KiteRequestPipeline : IDisposable
                     out string? wwwAuth,
                     out string? authFailure))
             {
+                if (context.Items.TryGetValue(EdgeAuthenticationModule.RateLimitedItemKey, out object? retryObj) &&
+                    retryObj is int)
+                {
+                    frebScope?.RecordStage("AuthenticateRequest", "429 API Key Tier Rate Limited");
+                    await WriteErrorOrCustomPageAsync(
+                        context,
+                        site,
+                        compiledFeatures,
+                        StatusCodes.Status429TooManyRequests,
+                        "Too Many Requests",
+                        authFailure ?? "API key tier rate limit exceeded.").ConfigureAwait(false);
+                    return;
+                }
+
                 if (!string.IsNullOrEmpty(wwwAuth))
                 {
                     context.Response.Headers["WWW-Authenticate"] = wwwAuth;
@@ -1541,6 +1591,109 @@ public sealed class KiteRequestPipeline : IDisposable
         }
     }
 
+    private void RecordLiveRequestTrace(
+        HttpContext context,
+        CompiledSiteRoute? compiledSite,
+        string rawHost,
+        string requestPath,
+        string protocol,
+        int statusCode,
+        double elapsedMs,
+        Activity? activity,
+        FrebTraceScope? frebScope)
+    {
+        string traceId = activity?.TraceId.ToHexString() ?? Guid.NewGuid().ToString("N");
+        var reqHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var h in context.Request.Headers)
+        {
+            if (h.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
+                h.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase))
+            {
+                reqHeaders[h.Key] = "[redacted]";
+            }
+            else if (reqHeaders.Count < 16)
+            {
+                reqHeaders[h.Key] = h.Value.ToString();
+            }
+        }
+
+        var respHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var h in context.Response.Headers)
+        {
+            if (respHeaders.Count < 16)
+            {
+                respHeaders[h.Key] = h.Value.ToString();
+            }
+        }
+
+        var spans = new List<RequestTraceSpan>();
+        double total = Math.Max(0.05, Math.Round(elapsedMs, 3));
+        if (frebScope is not null)
+        {
+            IReadOnlyList<FrebStageTiming> stages = frebScope.SnapshotStages();
+            double cursor = 0;
+            foreach (FrebStageTiming st in stages)
+            {
+                double dur = Math.Max(0.01, Math.Round(st.DurationMs, 3));
+                spans.Add(new RequestTraceSpan
+                {
+                    Name = st.StageName,
+                    StartOffsetMs = Math.Round(cursor, 3),
+                    DurationMs = dur,
+                    Category = st.StageName.Contains("Auth", StringComparison.OrdinalIgnoreCase) ? "auth"
+                        : st.StageName.Contains("Cache", StringComparison.OrdinalIgnoreCase) ? "cache"
+                        : st.StageName.Contains("Route", StringComparison.OrdinalIgnoreCase) ? "routing"
+                        : "handler",
+                    Detail = st.Outcome
+                });
+                cursor += dur;
+            }
+        }
+
+        if (spans.Count == 0)
+        {
+            spans.Add(new RequestTraceSpan
+            {
+                Name = "RouteAndPolicy",
+                StartOffsetMs = 0,
+                DurationMs = Math.Round(total * 0.2, 3),
+                Category = "routing",
+                Detail = compiledSite?.Site.Id ?? "unmatched"
+            });
+            spans.Add(new RequestTraceSpan
+            {
+                Name = "ExecuteAndSend",
+                StartOffsetMs = Math.Round(total * 0.2, 3),
+                DurationMs = Math.Round(total * 0.8, 3),
+                Category = "handler",
+                Detail = $"HTTP {statusCode}"
+            });
+        }
+
+        var entry = new RequestTraceEntry
+        {
+            TraceId = traceId,
+            TimestampUtc = _timeProvider.GetUtcNow(),
+            Method = context.Request.Method,
+            Scheme = context.Request.Scheme,
+            Host = rawHost,
+            Path = requestPath,
+            Query = context.Request.QueryString.Value ?? "",
+            Protocol = protocol,
+            StatusCode = statusCode,
+            SiteId = compiledSite?.Site.Id,
+            PoolId = compiledSite?.Site.RootApplication.PoolId,
+            TotalDurationMs = total,
+            ResponseBytes = context.Response.ContentLength ?? 0,
+            RequestHeaders = reqHeaders,
+            ResponseHeaders = respHeaders,
+            Spans = spans
+        };
+
+        long slotIdx = Interlocked.Increment(ref _recentTraceSeq) - 1;
+        Volatile.Write(ref _recentTraces[slotIdx % _recentTraces.Length], entry);
+    }
+
     private void FinalizeRequest(
         HttpContext context,
         long startTimestamp,
@@ -1574,6 +1727,26 @@ public sealed class KiteRequestPipeline : IDisposable
 
         int finalStatus = context.Response.StatusCode;
         RecordStatusClass(finalStatus, activeSlot, activeSiteSlot);
+
+        string proto = context.Request.Protocol ?? "HTTP/1.1";
+        if (proto.StartsWith("HTTP/3", StringComparison.OrdinalIgnoreCase))
+        {
+            Volatile.Write(ref activeSlot.Http3Requests, activeSlot.Http3Requests + 1);
+        }
+        else if (proto.StartsWith("HTTP/2", StringComparison.OrdinalIgnoreCase))
+        {
+            Volatile.Write(ref activeSlot.Http2Requests, activeSlot.Http2Requests + 1);
+        }
+        else
+        {
+            Volatile.Write(ref activeSlot.Http1Requests, activeSlot.Http1Requests + 1);
+        }
+
+        if (routeTable.ServerConfig.Observability.EnableOpenTelemetryTracing &&
+            !requestPath.StartsWith("/__kite/", StringComparison.OrdinalIgnoreCase))
+        {
+            RecordLiveRequestTrace(context, compiledSite, rawHost, requestPath, proto, finalStatus, elapsedMs, activity, frebScope);
+        }
 
         if (frebScope is not null ||
             activity is not null ||

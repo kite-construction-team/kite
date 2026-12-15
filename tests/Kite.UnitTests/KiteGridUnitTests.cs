@@ -212,4 +212,42 @@ public sealed class KiteGridUnitTests
         (string otherPrivPem, _) = GridCrypto.GenerateKemKeyPair();
         Assert.ThrowsAny<CryptographicException>(() => GridCrypto.OpenHybridPayload(sealedEnvelope, otherPrivPem, aad));
     }
+
+    [Fact]
+    public void GridWasmRuntime_OptInKvCapability_StaysDisabledByDefaultAndPersistsWhenEnabled()
+    {
+        using var runtime = new GridWasmRuntime();
+        byte[] kvWasm = GridWasmTemplates.BuildKvEchoWorker();
+        string sha = runtime.LoadAndCacheModule(kvWasm);
+
+        // Default zero-capability sandbox must refuse to link kite_host::kv_*
+        GridExecutionResult denied = runtime.ExecuteHttp(sha, GridRequest.Get("/first"));
+        Assert.False(denied.Succeeded);
+        Assert.NotNull(denied.Error);
+
+        // Opt-in scoped ephemeral KV succeeds and persists across requests for this worker
+        var policy = new Kite.Core.Models.GridCapabilityPolicy { AllowEphemeralKv = true };
+        GridExecutionResult first = runtime.ExecuteHttp(sha, GridRequest.Get("/first"), capabilities: policy);
+        Assert.True(first.Succeeded, first.Error);
+        Assert.Contains("/first", Encoding.UTF8.GetString(first.Response.GetBodyBytes()));
+
+        GridExecutionResult second = runtime.ExecuteHttp(sha, GridRequest.Get("/second"), capabilities: policy);
+        Assert.True(second.Succeeded, second.Error);
+        // Second call reads back the cached "/first" payload stored in scoped KV
+        Assert.Contains("/first", Encoding.UTF8.GetString(second.Response.GetBodyBytes()));
+    }
+
+    [Fact]
+    public void GridCrypto_NodeIdentityPinning_VerifiesPinnedNodeAndRejectsUntrusted()
+    {
+        (string nodePriv, string nodePub) = GridCrypto.GenerateSigningKeyPair();
+        (_, string otherPub) = GridCrypto.GenerateSigningKeyPair();
+        string nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+
+        (string sig, string returnedPub) = GridCrypto.SignNodeIdentity("eu-node-1", nonce, nodePriv);
+        Assert.Equal(nodePub, returnedPub);
+        Assert.True(GridCrypto.VerifyNodeIdentity("eu-node-1", nonce, sig, returnedPub, [nodePub]));
+        Assert.False(GridCrypto.VerifyNodeIdentity("eu-node-2", nonce, sig, returnedPub, [nodePub]));
+        Assert.False(GridCrypto.VerifyNodeIdentity("eu-node-1", nonce, sig, returnedPub, [otherPub]));
+    }
 }

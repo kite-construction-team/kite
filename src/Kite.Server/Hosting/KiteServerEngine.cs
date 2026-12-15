@@ -441,6 +441,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
         long workingSet = 0;
         try { workingSet = Environment.WorkingSet; } catch { }
 
+        (long h1Count, long h2Count, long h3Count) = _pipeline.GetProtocolRequestCounts();
         var serverStatus = new ServerStatus
         {
             ServerPid = Environment.ProcessId,
@@ -456,6 +457,11 @@ public sealed class KiteServerEngine : IAsyncDisposable
             ActiveConnections = _pipeline.ActiveConnections,
             TotalBytesSent = _pipeline.TotalBytesSent,
             TotalBytesReceived = _pipeline.TotalBytesReceived,
+            Http1Requests = h1Count,
+            Http2Requests = h2Count,
+            Http3Requests = h3Count,
+            Http3Enabled = snapshot.Server.Transport.EnableHttp3,
+            QuicZeroRttEnabled = snapshot.Server.Transport.EnableHttp3 && snapshot.Server.Transport.EnableQuicZeroRtt,
             RequestsPerSecond = latestBucket.RequestsPerSecond,
             MbpsOut = Math.Round((latestBucket.BytesSentPerSecond * 8.0) / 1_000_000.0, 3),
             MbpsIn = Math.Round((latestBucket.BytesReceivedPerSecond * 8.0) / 1_000_000.0, 3),
@@ -484,9 +490,18 @@ public sealed class KiteServerEngine : IAsyncDisposable
             ct).ConfigureAwait(false);
         await _meshCoordinator.UpdateRegistrationAsync(snapshot, ct, _activePortRemaps).ConfigureAwait(false);
 
-        // 4. Flush pending W3C access logs and FREB traces
+        // 4. Flush pending W3C access logs, live request traces, and FREB traces
         await FlushW3CLogsAsync(now, ct).ConfigureAwait(false);
         await FlushFrebTracesAsync(snapshot, ct).ConfigureAwait(false);
+        List<RequestTraceEntry> liveTraces = _pipeline.CaptureRecentTraces(100);
+        if (liveTraces.Count > 0)
+        {
+            await AtomicJsonStore.WriteAtomicAsync(
+                _layout.TracesSnapshotPath,
+                liveTraces,
+                KiteJsonContext.Default.ListRequestTraceEntry,
+                ct).ConfigureAwait(false);
+        }
     }
 
     private async ValueTask OnConfigurationSnapshotChangedAsync(ConfigSnapshot nextSnapshot)

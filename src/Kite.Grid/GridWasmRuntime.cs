@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
 using System.Text;
 using System.Text.Json;
+using Kite.Core.Models;
 using Wasmtime;
 
 namespace Kite.Grid;
@@ -31,6 +34,8 @@ public sealed class GridWasmRuntime : IDisposable
     private readonly Lock _cacheLock = new();
     private readonly Dictionary<string, CachedModuleEntry> _moduleCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _lruOrder = new();
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte[]>> _ephemeralKv = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HttpClient _fetchClient = new() { Timeout = TimeSpan.FromSeconds(5) };
     private long _cachedBytes;
     private long _maxCacheBytes;
     private bool _disposed;
@@ -164,7 +169,8 @@ public sealed class GridWasmRuntime : IDisposable
     public GridExecutionResult ExecuteHttp(
         string moduleSha256,
         GridHttpRequest request,
-        GridSandboxLimits? limits = null)
+        GridSandboxLimits? limits = null,
+        GridCapabilityPolicy? capabilities = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(request);
@@ -193,7 +199,7 @@ public sealed class GridWasmRuntime : IDisposable
         ulong initialFuel = Math.Max(10_000UL, effLimits.MaxFuel);
         long maxMemoryBytes = Math.Clamp(effLimits.MaxMemoryMb, 1, 256) * 1024L * 1024L;
         int maxResponseBytes = Math.Clamp(effLimits.MaxResponseBytes, 4096, 16 * 1024 * 1024);
-        ulong epochTicks = (ulong)Math.Max(2, (int)Math.Ceiling(Math.Clamp(effLimits.MaxExecutionMs, 20, 30_000) / (double)EpochTickMs));
+        ulong epochTicks = (ulong)Math.Max(2, (int)Math.Ceiling(Math.Clamp(effLimits.MaxExecutionMs, 20, 300_000) / (double)EpochTickMs));
 
         using var store = new Store(_engine);
         store.Fuel = initialFuel;
@@ -208,8 +214,8 @@ public sealed class GridWasmRuntime : IDisposable
         try
         {
             GridHttpResponse response = entry.UsesDirectAbi
-                ? ExecuteDirectAbi(store, entry.Module, request, maxResponseBytes)
-                : ExecuteWasiStdioAbi(store, entry.Module, request, maxResponseBytes);
+                ? ExecuteDirectAbi(store, entry.Module, moduleSha256, request, maxResponseBytes, capabilities)
+                : ExecuteWasiStdioAbi(store, entry.Module, moduleSha256, request, maxResponseBytes, capabilities);
 
             ulong fuelUsed = initialFuel >= store.Fuel ? initialFuel - store.Fuel : initialFuel;
             double ms = Math.Round(Stopwatch.GetElapsedTime(startTs).TotalMilliseconds, 3);
@@ -257,9 +263,16 @@ public sealed class GridWasmRuntime : IDisposable
         }
     }
 
-    private GridHttpResponse ExecuteDirectAbi(Store store, Module module, GridHttpRequest request, int maxResponseBytes)
+    private GridHttpResponse ExecuteDirectAbi(
+        Store store,
+        Module module,
+        string moduleSha256,
+        GridHttpRequest request,
+        int maxResponseBytes,
+        GridCapabilityPolicy? capabilities)
     {
         using var linker = new Linker(_engine);
+        DefineOptInHostCapabilities(linker, moduleSha256, capabilities);
         Instance instance = linker.Instantiate(store, module);
 
         Memory memory = instance.GetMemory("memory")
@@ -296,7 +309,13 @@ public sealed class GridWasmRuntime : IDisposable
         return ParseWorkerResponseBytes(respSpan);
     }
 
-    private GridHttpResponse ExecuteWasiStdioAbi(Store store, Module module, GridHttpRequest request, int maxResponseBytes)
+    private GridHttpResponse ExecuteWasiStdioAbi(
+        Store store,
+        Module module,
+        string moduleSha256,
+        GridHttpRequest request,
+        int maxResponseBytes,
+        GridCapabilityPolicy? capabilities)
     {
         byte[] reqBytes = JsonSerializer.SerializeToUtf8Bytes(request, GridJsonContext.Default.GridHttpRequest);
         string stdinFile = Path.Combine(Path.GetTempPath(), $"kite-grid-in-{Guid.NewGuid():N}.json");
@@ -324,6 +343,7 @@ public sealed class GridWasmRuntime : IDisposable
 
             using var linker = new Linker(_engine);
             linker.DefineWasi();
+            DefineOptInHostCapabilities(linker, moduleSha256, capabilities);
             Instance instance = linker.Instantiate(store, module);
             Action? start = instance.GetAction("_start");
             if (start is null)
@@ -343,6 +363,150 @@ public sealed class GridWasmRuntime : IDisposable
         {
             try { if (File.Exists(stdinFile)) File.Delete(stdinFile); } catch { }
         }
+    }
+
+    private void DefineOptInHostCapabilities(Linker linker, string moduleSha256, GridCapabilityPolicy? policy)
+    {
+        if (policy is null)
+        {
+            return;
+        }
+
+        if (policy.AllowEphemeralKv)
+        {
+            ConcurrentDictionary<string, byte[]> bucket = _ephemeralKv.GetOrAdd(
+                moduleSha256,
+                static _ => new ConcurrentDictionary<string, byte[]>(StringComparer.Ordinal));
+            int maxKeys = Math.Clamp(policy.MaxKvKeysPerWorker, 1, 10_000);
+            int maxValBytes = Math.Clamp(policy.MaxKvValueBytes, 64, 1_048_576);
+
+            linker.DefineFunction("kite_host", "kv_set", (Caller caller, int keyPtr, int keyLen, int valPtr, int valLen) =>
+            {
+                Memory? mem = caller.GetMemory("memory");
+                if (mem is null || keyLen <= 0 || keyLen > 256 || valLen < 0 || valLen > maxValBytes)
+                {
+                    return -1;
+                }
+                if (keyPtr < 0 || keyPtr + keyLen > mem.GetLength() || valPtr < 0 || valPtr + valLen > mem.GetLength())
+                {
+                    return -1;
+                }
+
+                string key = Encoding.UTF8.GetString(mem.GetSpan(keyPtr, keyLen));
+                if (!bucket.ContainsKey(key) && bucket.Count >= maxKeys)
+                {
+                    return -2;
+                }
+
+                bucket[key] = mem.GetSpan(valPtr, valLen).ToArray();
+                return 0;
+            });
+
+            linker.DefineFunction("kite_host", "kv_get", (Caller caller, int keyPtr, int keyLen, int outPtr, int outCap) =>
+            {
+                Memory? mem = caller.GetMemory("memory");
+                if (mem is null || keyLen <= 0 || keyLen > 256 || outCap < 0)
+                {
+                    return -1;
+                }
+                if (keyPtr < 0 || keyPtr + keyLen > mem.GetLength() || outPtr < 0 || outPtr + outCap > mem.GetLength())
+                {
+                    return -1;
+                }
+
+                string key = Encoding.UTF8.GetString(mem.GetSpan(keyPtr, keyLen));
+                if (!bucket.TryGetValue(key, out byte[]? val))
+                {
+                    return -1;
+                }
+                if (val.Length > outCap)
+                {
+                    return -2;
+                }
+
+                val.CopyTo(mem.GetSpan(outPtr, val.Length));
+                return val.Length;
+            });
+        }
+
+        if (policy.AllowedFetchHosts is { Count: > 0 })
+        {
+            int fetchCount = 0;
+            int maxCalls = Math.Clamp(policy.MaxFetchCallsPerJob, 1, 32);
+            int maxResp = Math.Clamp(policy.MaxFetchResponseBytes, 1024, 2 * 1024 * 1024);
+
+            linker.DefineFunction("kite_host", "http_fetch", (Caller caller, int urlPtr, int urlLen, int outPtr, int outCap) =>
+            {
+                if (Interlocked.Increment(ref fetchCount) > maxCalls)
+                {
+                    return -3;
+                }
+
+                Memory? mem = caller.GetMemory("memory");
+                if (mem is null || urlLen <= 0 || urlLen > 2048 || outCap <= 0)
+                {
+                    return -1;
+                }
+                if (urlPtr < 0 || urlPtr + urlLen > mem.GetLength() || outPtr < 0 || outPtr + outCap > mem.GetLength())
+                {
+                    return -1;
+                }
+
+                string urlText = Encoding.UTF8.GetString(mem.GetSpan(urlPtr, urlLen));
+                if (!Uri.TryCreate(urlText, UriKind.Absolute, out Uri? uri) ||
+                    (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                {
+                    return -1;
+                }
+
+                bool hostAllowed = policy.AllowedFetchHosts.Any(h =>
+                    string.Equals(h.Trim(), uri.Host, StringComparison.OrdinalIgnoreCase) ||
+                    (h.StartsWith("*.", StringComparison.Ordinal) && uri.Host.EndsWith(h[1..], StringComparison.OrdinalIgnoreCase)));
+                if (!hostAllowed)
+                {
+                    return -4;
+                }
+
+                if (!policy.AllowPrivateNetworkFetch && IsPrivateOrLoopbackHost(uri.Host))
+                {
+                    return -5;
+                }
+
+                try
+                {
+                    using HttpResponseMessage resp = _fetchClient.GetAsync(uri).GetAwaiter().GetResult();
+                    byte[] body = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
+                    int copyLen = Math.Min(body.Length, Math.Min(maxResp, outCap));
+                    body.AsSpan(0, copyLen).CopyTo(mem.GetSpan(outPtr, copyLen));
+                    return copyLen;
+                }
+                catch
+                {
+                    return -6;
+                }
+            });
+        }
+    }
+
+    private static bool IsPrivateOrLoopbackHost(string host)
+    {
+        if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (IPAddress.TryParse(host, out IPAddress? ip))
+        {
+            if (IPAddress.IsLoopback(ip)) return true;
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length == 4)
+            {
+                if (b[0] == 10) return true;
+                if (b[0] == 172 && b[1] is >= 16 and <= 31) return true;
+                if (b[0] == 192 && b[1] == 168) return true;
+                if (b[0] == 169 && b[1] == 254) return true;
+            }
+        }
+        return false;
     }
 
     private static GridHttpResponse ParseWorkerResponseBytes(ReadOnlySpan<byte> payload)
@@ -461,6 +625,7 @@ public sealed class GridWasmRuntime : IDisposable
             _cachedBytes = 0;
         }
 
+        _fetchClient.Dispose();
         _engine.Dispose();
     }
 }
@@ -560,6 +725,38 @@ public static class GridWasmTemplates
                 (if (i32.eq (memory.grow (i32.const {{pagesToGrow}})) (i32.const -1))
                   (then (unreachable)))
                 (i64.const 0))
+            )
+            """;
+        return Module.ConvertText(wat);
+    }
+
+    /// <summary>
+    /// Creates a minimal Wasm worker using opt-in <c>kite_host::kv_get</c> / <c>kite_host::kv_set</c>
+    /// to store and return a persisted value in the worker's scoped ephemeral KV bucket.
+    /// </summary>
+    public static byte[] BuildKvEchoWorker()
+    {
+        const string wat = """
+            (module
+              (import "kite_host" "kv_set" (func $kv_set (param i32 i32 i32 i32) (result i32)))
+              (import "kite_host" "kv_get" (func $kv_get (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1 2)
+              (data (i32.const 16) "k")
+              (func (export "kite_alloc") (param $len i32) (result i32)
+                (i32.const 1024))
+              (func (export "kite_handle") (param $ptr i32) (param $len i32) (result i64)
+                (local $got i32)
+                (local.set $got (call $kv_get (i32.const 16) (i32.const 1) (i32.const 4096) (i32.const 2048)))
+                (if (i32.lt_s (local.get $got) (i32.const 0))
+                  (then
+                    (drop (call $kv_set (i32.const 16) (i32.const 1) (local.get $ptr) (local.get $len)))
+                    (return
+                      (i64.or
+                        (i64.shl (i64.extend_i32_u (local.get $ptr)) (i64.const 32))
+                        (i64.extend_i32_u (local.get $len))))))
+                (i64.or
+                  (i64.shl (i64.const 4096) (i64.const 32))
+                  (i64.extend_i32_u (local.get $got))))
             )
             """;
         return Module.ConvertText(wat);

@@ -55,6 +55,11 @@ public sealed class ServerStatus
     public long ActiveConnections { get; set; }
     public long TotalBytesSent { get; set; }
     public long TotalBytesReceived { get; set; }
+    public long Http1Requests { get; set; }
+    public long Http2Requests { get; set; }
+    public long Http3Requests { get; set; }
+    public bool Http3Enabled { get; set; }
+    public bool QuicZeroRttEnabled { get; set; }
     public double RequestsPerSecond { get; set; }
     public double MbpsOut { get; set; }
     public double MbpsIn { get; set; }
@@ -260,4 +265,35 @@ public sealed class PipelineTraceResult
     public string FinalOutcome { get; set; } = "Allowed";
     public Dictionary<string, string> AppliedHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<FrebStageTiming> Stages { get; set; } = [];
+}
+
+/// <summary>Live captured HTTP request trace for Studio's Request Inspector, Trace Waterfall, and 1-Click Replay.</summary>
+public sealed class RequestTraceEntry
+{
+    public string TraceId { get; set; } = "";
+    public DateTimeOffset TimestampUtc { get; set; } = DateTimeOffset.UtcNow;
+    public string Method { get; set; } = "GET";
+    public string Scheme { get; set; } = "http";
+    public string Host { get; set; } = "localhost";
+    public string Path { get; set; } = "/";
+    public string Query { get; set; } = "";
+    public string Protocol { get; set; } = "HTTP/1.1";
+    public int StatusCode { get; set; } = 200;
+    public string? SiteId { get; set; }
+    public string? PoolId { get; set; }
+    public string? RouteRuleId { get; set; }
+    public double TotalDurationMs { get; set; }
+    public long ResponseBytes { get; set; }
+    public Dictionary<string, string> RequestHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> ResponseHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<RequestTraceSpan> Spans { get; set; } = [];
+}
+
+public sealed class RequestTraceSpan
+{
+    public string Name { get; set; } = "";
+    public double StartOffsetMs { get; set; }
+    public double DurationMs { get; set; }
+    public string Category { get; set; } = "pipeline";
+    public string Detail { get; set; } = "";
 }

@@ -80,6 +80,7 @@ public sealed class GridNodeLocalStatus
     public string NodeId { get; set; } = "";
     public string Region { get; set; } = "default";
     public string? CoordinatorUrl { get; set; }
+    public string? ActiveCoordinatorUrl { get; set; }
     public string CryptoSuite { get; set; } = GridCrypto.KemAlgorithmSuite;
     public string SigningSuite { get; set; } = GridCrypto.SigningAlgorithmSuite;
     public int ActiveJobs { get; set; }
@@ -132,6 +133,10 @@ public sealed class GridWireMessage
     public string? KemMlKemCiphertextBase64 { get; set; }
     public string? KemNonceBase64 { get; set; }
 
+    // Optional PQC Node Identity Pinning (ECDSA-P384 + ML-DSA-87 signature over nodeId + clientNonce)
+    public string? NodeIdentityPublicKeyBase64 { get; set; }
+    public string? NodeIdentitySignatureBase64 { get; set; }
+
     // Sealed AES-256-GCM envelope fields (Type == "sealed")
     public long SealedSeq { get; set; }
     public string? SealedNonceBase64 { get; set; }
@@ -149,6 +154,36 @@ public sealed class GridWireMessage
     public string? Error { get; set; }
 }
 
+public sealed class GridMapRequest
+{
+    public List<GridHttpRequest> Items { get; set; } = [];
+    public string? PreferredRegion { get; set; }
+    public int MaxParallelism { get; set; } = 16;
+}
+
+public sealed class GridMapItemResult
+{
+    public int Index { get; set; }
+    public string? NodeId { get; set; }
+    public string? Region { get; set; }
+    public GridHttpResponse? Response { get; set; }
+    public ulong FuelConsumed { get; set; }
+    public double DurationMs { get; set; }
+    public string? Error { get; set; }
+    public bool Succeeded => Error is null;
+}
+
+public sealed class GridMapResponse
+{
+    public string Slug { get; set; } = "";
+    public int TotalItems { get; set; }
+    public int SucceededCount { get; set; }
+    public int FailedCount { get; set; }
+    public ulong TotalFuelConsumed { get; set; }
+    public double TotalDurationMs { get; set; }
+    public List<GridMapItemResult> Results { get; set; } = [];
+}
+
 [JsonSourceGenerationOptions(
     WriteIndented = false,
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
@@ -163,6 +198,9 @@ public sealed class GridWireMessage
 [JsonSerializable(typeof(GridNodeLocalStatus))]
 [JsonSerializable(typeof(GridCoordinatorStatus))]
 [JsonSerializable(typeof(GridWireMessage))]
+[JsonSerializable(typeof(GridMapRequest))]
+[JsonSerializable(typeof(GridMapItemResult))]
+[JsonSerializable(typeof(GridMapResponse))]
 public partial class GridJsonContext : JsonSerializerContext
 {
 }
@@ -364,6 +402,38 @@ public static class GridCrypto
         payload[SigningDomainContext.Length] = 0x00;
         digest.CopyTo(payload.AsSpan(SigningDomainContext.Length + 1));
         return payload;
+    }
+
+    /// <summary>
+    /// Signs a contributor node's handshake identity (<c>nodeId</c> + ephemeral <c>clientNonceBase64</c>)
+    /// using hybrid <b>ECDSA P-384 + ML-DSA-87</b> for pinned-node coordinator authentication.
+    /// </summary>
+    public static (string SignatureBase64, string PublicKeyBase64) SignNodeIdentity(
+        string nodeId,
+        string clientNonceBase64,
+        string nodeIdentityPrivateKeyPem)
+    {
+        byte[] challenge = Encoding.UTF8.GetBytes($"kite-grid-node-id-v1|{nodeId.Trim()}|{clientNonceBase64.Trim()}");
+        return SignModule(challenge, nodeIdentityPrivateKeyPem);
+    }
+
+    /// <summary>
+    /// Verifies a contributor node's hybrid <b>ECDSA P-384 + ML-DSA-87</b> identity signature against a coordinator's pinned public keys.
+    /// </summary>
+    public static bool VerifyNodeIdentity(
+        string nodeId,
+        string? clientNonceBase64,
+        string? signatureBase64,
+        string? publicKeyBase64,
+        IReadOnlyCollection<string> pinnedPublicKeys)
+    {
+        if (string.IsNullOrWhiteSpace(clientNonceBase64) || pinnedPublicKeys is not { Count: > 0 })
+        {
+            return false;
+        }
+
+        byte[] challenge = Encoding.UTF8.GetBytes($"kite-grid-node-id-v1|{nodeId.Trim()}|{clientNonceBase64.Trim()}");
+        return VerifyModuleSignature(challenge, signatureBase64, publicKeyBase64, pinnedPublicKeys);
     }
 
     // -------------------------------------------------------------------------

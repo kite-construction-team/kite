@@ -52,7 +52,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.4.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.5.0";
     }
 
     public void SwitchWorkspace(string kiteHomePath)
@@ -252,6 +252,22 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             return new InMemoryUiResponse(200, "application/json; charset=utf-8", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Cache-Control"] = "no-store" }, ms);
         }
 
+        if (path.Equals("/api/traces", StringComparison.OrdinalIgnoreCase))
+        {
+            List<RequestTraceEntry> traces = await ReadRecentTracesAsync(ct).ConfigureAwait(false);
+            byte[] jsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(traces, KiteJsonContext.Default.ListRequestTraceEntry));
+            var ms = new SegmentedBufferStream();
+            ms.Write(jsonBytes);
+            ms.Position = 0;
+            return new InMemoryUiResponse(200, "application/json; charset=utf-8", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Cache-Control"] = "no-store" }, ms);
+        }
+
+        if (path.Equals("/api/traces/replay", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleTracesReplayApiAsync(requestBody, ct).ConfigureAwait(false);
+        }
+
         if (path.Equals("/api/logs/stats", StringComparison.OrdinalIgnoreCase))
         {
             LogStoreStats stats = await LogStoreClient.GetStatsAsync(ct).ConfigureAwait(false);
@@ -395,11 +411,18 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             activeLogResponse = await LogStoreClient.QueryAsync(activeLogFilter, ct).ConfigureAwait(false);
         }
 
+        GridLiveTelemetrySummary? gridLive = scope == "grid"
+            ? await ReadGridLiveStatusAsync(ct).ConfigureAwait(false)
+            : null;
+        IReadOnlyList<RequestTraceEntry> liveTraces = scope == "traces"
+            ? await ReadRecentTracesAsync(ct).ConfigureAwait(false)
+            : [];
+
         var bodyBuffer = new SegmentedBufferStream();
         StringBuilder sb = KiteObjectPools.StringBuilderPool.Get();
         try
         {
-            RenderPageHtml(sb, workspace, scope, entity, tab, flashMessage, selectedPool, selectedSite, recentSiteLogs, recentFrebTraces, fleetInstances, activeLogResponse, activeLogFilter);
+            RenderPageHtml(sb, workspace, scope, entity, tab, flashMessage, selectedPool, selectedSite, recentSiteLogs, recentFrebTraces, fleetInstances, activeLogResponse, activeLogFilter, gridLive, liveTraces);
             byte[] utf8 = Encoding.UTF8.GetBytes(sb.ToString());
             bodyBuffer.Write(utf8);
             bodyBuffer.Position = 0;
@@ -946,6 +969,9 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                     : $"Site '{siteId}' not found.");
             }
 
+            case "/actions/grid-save":
+                return await HandleGridSaveActionAsync(form, ct).ConfigureAwait(false);
+
             default:
                 return await HandleFeatureAndWorkerPostAsync(path, form, defaultScope, defaultEntity, defaultTab, ct).ConfigureAwait(false);
         }
@@ -964,17 +990,21 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         IReadOnlyList<FrebTraceRecord> recentFrebTraces,
         IReadOnlyList<InstanceDescriptor>? fleetInstances = null,
         LogQueryResponse? logStoreResponse = null,
-        LogQueryRequest? logStoreFilter = null)
+        LogQueryRequest? logStoreFilter = null,
+        GridLiveTelemetrySummary? gridLiveStatus = null,
+        IReadOnlyList<RequestTraceEntry>? liveTraces = null)
     {
         ServerConfig srvCfg = workspace.ServerConfig;
         ServerStatus? srvStatus = workspace.ServerStatus;
         bool isOnline = workspace.IsServerOnline;
 
         bool isLogsView = scope == "logs";
-        bool isConfigView = !isLogsView && (scope == "config" || (scope == "server" && string.Equals(tab, "settings", StringComparison.OrdinalIgnoreCase)));
-        bool isWorkersView = !isLogsView && (scope == "workers" || (scope == "sites" && string.Equals(tab, "logs", StringComparison.OrdinalIgnoreCase)));
-        bool isSitesOrPoolsView = !isLogsView && !isWorkersView && (scope is "sites" or "pools");
-        bool isDashboardView = !isLogsView && !isConfigView && !isWorkersView && !isSitesOrPoolsView;
+        bool isGridView = scope == "grid";
+        bool isTracesView = scope == "traces";
+        bool isConfigView = !isLogsView && !isGridView && !isTracesView && (scope == "config" || (scope == "server" && string.Equals(tab, "settings", StringComparison.OrdinalIgnoreCase)));
+        bool isWorkersView = !isLogsView && !isGridView && !isTracesView && (scope == "workers" || (scope == "sites" && string.Equals(tab, "logs", StringComparison.OrdinalIgnoreCase)));
+        bool isSitesOrPoolsView = !isLogsView && !isGridView && !isTracesView && !isWorkersView && (scope is "sites" or "pools");
+        bool isDashboardView = !isLogsView && !isGridView && !isTracesView && !isConfigView && !isWorkersView && !isSitesOrPoolsView;
 
         int onlineSitesCount = workspace.Sites.Count(s => s.EffectiveState == RuntimeResourceState.Started);
         int runningPoolsCount = workspace.Pools.Count(p => p.EffectiveState == RuntimeResourceState.Started);
@@ -1116,6 +1146,12 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         string navLogsCls = isLogsView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
             : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+        string navTracesCls = isTracesView
+            ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+        string navGridCls = isGridView
+            ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
 
         sb.Append($"""
             <aside class="fixed left-0 top-14 bottom-8 w-72 bg-surface-container-low/95 border-b border-surface-variant z-40 flex flex-col justify-between overflow-y-auto" style="border-right: 1px solid rgba(255,255,255,0.07);">
@@ -1147,6 +1183,14 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                         <a href="/?scope=logs" class="{navLogsCls}" data-path="log-store-explorer">
                             <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
                             <span>Log Store Service</span>
+                        </a>
+                        <a href="/?scope=traces" class="{navTracesCls}" data-path="traces-and-replay">
+                            <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="15" y2="6"/><line x1="7" y1="12" x2="21" y2="12"/><line x1="11" y1="18" x2="19" y2="18"/></svg>
+                            <span>Traces &amp; Replay</span>
+                        </a>
+                        <a href="/?scope=grid" class="{navGridCls}" data-path="kite-grid-compute">
+                            <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><line x1="12" y1="8" x2="5" y2="16"/><line x1="12" y1="8" x2="19" y2="16"/><line x1="8" y1="19" x2="16" y2="19"/></svg>
+                            <span>Kite Grid Compute</span>
                         </a>
                     </nav>
 
@@ -1249,6 +1293,14 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         if (isLogsView)
         {
             RenderLogStoreExplorerView(sb, workspace, logStoreResponse ?? new LogQueryResponse(), logStoreFilter ?? new LogQueryRequest());
+        }
+        else if (isGridView)
+        {
+            RenderKiteGridView(sb, workspace, gridLiveStatus);
+        }
+        else if (isTracesView)
+        {
+            RenderTracesWaterfallView(sb, workspace, liveTraces ?? []);
         }
         else if (isDashboardView)
         {

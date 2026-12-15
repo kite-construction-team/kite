@@ -121,6 +121,9 @@ public static class KiteCliRunner
             case "instances":
                 return await ListInstancesAsync(outConsole, ct).ConfigureAwait(false);
 
+            case "upgrade":
+                return await KiteSelfUpdater.ExecuteAsync(args[1..], layout, outConsole, errConsole, output, error, ct).ConfigureAwait(false);
+
             default:
                 KiteConsole.WriteError(errConsole, $"Unknown command '{args[0]}'.");
                 PrintUsage(outConsole);
@@ -791,6 +794,7 @@ public static class KiteCliRunner
         cmds.AddRow(Cmd("history | rollback", "<snapshotId> [--home <path>]"), "List automatic backups or atomically restore a previous snapshot");
         cmds.AddRow(Cmd("deploy", "--site <id> [--path <dir>] [--swap]"), "Stage and swap Blue/Green deployment slots");
         cmds.AddRow(Cmd("import", "--format <nginx|caddy|iis> --file <path> [--apply]"), "Convert Nginx, Caddy, or IIS configs into KITE_HOME");
+        cmds.AddRow(Cmd("upgrade", "[--version <latest|x.y.z>] [--check] [--from-archive <zip>] [--verify-key <pub>]"), "Verify (SHA-256 + ECDSA-P384/ML-DSA-87) and swap Kite binaries cleanly");
         cmds.AddRow(Cmd("version | --version"), "Print Kite CLI version and target RID");
         console.Write(cmds);
     }
@@ -805,7 +809,7 @@ public static class KiteCliRunner
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.4.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.5.0";
     }
 
     private static int PrintVersion(IAnsiConsole outConsole, TextWriter rawOutput)
