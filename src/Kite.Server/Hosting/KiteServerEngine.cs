@@ -54,6 +54,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
     private readonly IKiteLogSink _logSink;
     private readonly EdgePluginHost _pluginHost = new();
     private readonly EdgeMeshCoordinator _meshCoordinator;
+    private readonly EdgeCronScheduler _cronScheduler;
+    private readonly EdgeAlertWebhookService _alertService;
     private KiteGridNodeAgent? _gridAgent;
     private double _lastPublishedLocalRps;
     private RedisRespClient? _redisState;
@@ -108,6 +110,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
             () => _logStoreServiceLazy.IsValueCreated ? _logStoreServiceLazy.Value.EndpointDescriptor : null,
             poolId => _poolToPrimarySiteId.TryGetValue(poolId, out string? siteId) ? siteId : poolId);
         _meshCoordinator = new EdgeMeshCoordinator(layout, _startedAtUtc, enableKestrelListeners, meshModeOverride, registryDirectoryOverride);
+        _cronScheduler = new EdgeCronScheduler(_timeProvider);
+        _alertService = new EdgeAlertWebhookService(_timeProvider);
         _acmeManager = new AcmeCertificateManager(_layout, _certificateProvider, timeProvider: _timeProvider);
         _upstreamManager = new UpstreamClusterManager(_timeProvider);
 
@@ -122,7 +126,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
             EnqueueJsonLogLine,
             () => _redisState,
             _pluginHost,
-            _meshCoordinator.ResolvePeerTarget);
+            _meshCoordinator.ResolvePeerTarget,
+            _layout);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -292,7 +297,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
                 await ReconcileKestrelListenersAsync(snapshot, ct).ConfigureAwait(false);
             }
 
-            // 4. Reconcile opt-in Kite Grid contributor agent (zero overhead when grid.enabled == false)
+            // 4. Reconcile opt-in Kite Grid contributor agent & Cron schedules
+            _cronScheduler.UpdateSchedules(snapshot.Server.Schedules);
             if (snapshot.Server.Grid.Enabled && !string.IsNullOrWhiteSpace(snapshot.Server.Grid.CoordinatorUrl))
             {
                 _gridAgent ??= new KiteGridNodeAgent(
@@ -324,9 +330,11 @@ public sealed class KiteServerEngine : IAsyncDisposable
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
         // 1. Publish Pool Status files
+        var poolStatuses = new List<ApplicationPoolStatus>(_pools.Count);
         foreach (ApplicationPoolSupervisor pool in _pools.Values)
         {
             ApplicationPoolStatus poolStatus = pool.GetStatusSnapshot();
+            poolStatuses.Add(poolStatus);
             await AtomicJsonStore.WriteAtomicAsync(
                 _layout.GetPoolStatusPath(pool.PoolId),
                 poolStatus,
@@ -336,6 +344,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
 
         // 2. Publish Site Status files
         var activeBindingStrings = new List<string>();
+        var siteStatuses = new List<SiteStatus>(snapshot.Sites.Count);
         foreach (SiteConfig site in snapshot.Sites.Values)
         {
             SiteRuntimeTelemetry telemetry = _pipeline.GetSiteTelemetry(site.Id);
@@ -415,6 +424,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
                 UpdatedAtUtc = now
             };
 
+            siteStatuses.Add(siteStatus);
             await AtomicJsonStore.WriteAtomicAsync(
                 _layout.GetSiteStatusPath(site.Id),
                 siteStatus,
@@ -489,6 +499,18 @@ public sealed class KiteServerEngine : IAsyncDisposable
             KiteJsonContext.Default.ServerStatus,
             ct).ConfigureAwait(false);
         await _meshCoordinator.UpdateRegistrationAsync(snapshot, ct, _activePortRemaps).ConfigureAwait(false);
+
+        if (snapshot.Server.Alerting.Enabled)
+        {
+            _ = _alertService.EvaluateAndNotifyAsync(
+                snapshot.Server.Alerting,
+                snapshot.Server.ServerName,
+                latestBucket,
+                poolStatuses,
+                siteStatuses,
+                serverStatus.Upstreams,
+                CancellationToken.None);
+        }
 
         // 4. Flush pending W3C access logs, live request traces, and FREB traces
         await FlushW3CLogsAsync(now, ct).ConfigureAwait(false);
@@ -1187,6 +1209,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
         _pluginHost.Dispose();
         _redisState?.Dispose();
         _upstreamManager.Dispose();
+        await _cronScheduler.DisposeAsync().ConfigureAwait(false);
+        _alertService.Dispose();
         _acmeManager.Dispose();
         _certificateProvider.Dispose();
         await _meshCoordinator.DisposeAsync().ConfigureAwait(false);

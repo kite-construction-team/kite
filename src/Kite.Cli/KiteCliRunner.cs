@@ -124,6 +124,12 @@ public static class KiteCliRunner
             case "upgrade":
                 return await KiteSelfUpdater.ExecuteAsync(args[1..], layout, outConsole, errConsole, output, error, ct).ConfigureAwait(false);
 
+            case "sign-url":
+                return await SignUrlCliAsync(args[1..], outConsole, errConsole, ct).ConfigureAwait(false);
+
+            case "fleet":
+                return await FleetCliAsync(args[1..], layout, outConsole, errConsole, ct).ConfigureAwait(false);
+
             default:
                 KiteConsole.WriteError(errConsole, $"Unknown command '{args[0]}'.");
                 PrintUsage(outConsole);
@@ -795,6 +801,8 @@ public static class KiteCliRunner
         cmds.AddRow(Cmd("deploy", "--site <id> [--path <dir>] [--swap]"), "Stage and swap Blue/Green deployment slots");
         cmds.AddRow(Cmd("import", "--format <nginx|caddy|iis> --file <path> [--apply]"), "Convert Nginx, Caddy, or IIS configs into KITE_HOME");
         cmds.AddRow(Cmd("upgrade", "[--version <latest|x.y.z>] [--check] [--from-archive <zip>] [--verify-key <pub>]"), "Verify (SHA-256 + ECDSA-P384/ML-DSA-87) and swap Kite binaries cleanly");
+        cmds.AddRow(Cmd("sign-url", "<path> --secret <hmac> [--expires 3600] [--method GET] [--ip <ip>]"), "Generate an expiring HMAC-SHA384 or ECDSA-P384 signed URL");
+        cmds.AddRow(Cmd("fleet push", "--target <url> --sign-key <pem> [--token <secret>] [--home <path>]"), "Push a post-quantum signed config bundle to a follower Kite node");
         cmds.AddRow(Cmd("version | --version"), "Print Kite CLI version and target RID");
         console.Write(cmds);
     }
@@ -809,7 +817,7 @@ public static class KiteCliRunner
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.5.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.6.0";
     }
 
     private static int PrintVersion(IAnsiConsole outConsole, TextWriter rawOutput)
@@ -1168,6 +1176,96 @@ public static class KiteCliRunner
         {
             KiteConsole.WriteWarning(outConsole, "Dry-run complete. Re-run with --apply to write config files.");
         }
+        return 0;
+    }
+
+    private static async Task<int> SignUrlCliAsync(string[] args, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
+    {
+        string? path = args.FirstOrDefault(static a => !a.StartsWith('-'));
+        string? secret = ReadOption(args, "--secret");
+        string? keyFile = ReadOption(args, "--ecdsa-key");
+        string method = ReadOption(args, "--method") ?? "GET";
+        string? ip = ReadOption(args, "--ip");
+        int ttlSec = int.TryParse(ReadOption(args, "--expires"), out int s) ? Math.Max(1, s) : 3600;
+
+        if (string.IsNullOrWhiteSpace(path) || (string.IsNullOrWhiteSpace(secret) && string.IsNullOrWhiteSpace(keyFile)))
+        {
+            KiteConsole.WriteError(errConsole, "Usage: kite sign-url <path> --secret <hmac> [--ecdsa-key <p384.pem>] [--expires 3600] [--method GET] [--ip <clientIp>]");
+            return 1;
+        }
+
+        DateTimeOffset exp = DateTimeOffset.UtcNow.AddSeconds(ttlSec);
+        string signed;
+        if (!string.IsNullOrWhiteSpace(keyFile))
+        {
+            if (!File.Exists(keyFile))
+            {
+                KiteConsole.WriteError(errConsole, $"ECDSA P-384 private key not found: '{keyFile}'.");
+                return 1;
+            }
+            string pem = await File.ReadAllTextAsync(keyFile, ct).ConfigureAwait(false);
+            signed = Kite.Server.HttpModules.SignedUrlValidator.SignPathEcdsaP384(path, exp, pem, method, ip);
+        }
+        else
+        {
+            signed = Kite.Server.HttpModules.SignedUrlValidator.SignPathHmacSha384(path, exp, secret!, method, ip);
+        }
+
+        outConsole.MarkupLine($"[bold springgreen2]{KiteConsole.Esc(signed)}[/]");
+        return 0;
+    }
+
+    private static async Task<int> FleetCliAsync(string[] args, KiteHomeLayout layout, IAnsiConsole outConsole, IAnsiConsole errConsole, CancellationToken ct)
+    {
+        string sub = args.Length > 0 ? args[0].Trim().ToLowerInvariant() : "help";
+        if (sub != "push")
+        {
+            KiteConsole.WriteError(errConsole, "Usage: kite fleet push --target <http://node:port> --sign-key <key.pem> [--token <secret>] [--kem-key <pub>] [--home <path>]");
+            return 1;
+        }
+
+        string? target = ReadOption(args, "--target");
+        string? signKeyPath = ReadOption(args, "--sign-key");
+        string? token = ReadOption(args, "--token");
+        string? kemPubOpt = ReadOption(args, "--kem-key");
+
+        if (string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(signKeyPath) || !File.Exists(signKeyPath))
+        {
+            KiteConsole.WriteError(errConsole, "Usage: kite fleet push --target <http://node:port> --sign-key <key.pem> [--token <secret>] [--kem-key <pub>] [--home <path>]");
+            return 1;
+        }
+
+        string privPem = await File.ReadAllTextAsync(signKeyPath, ct).ConfigureAwait(false);
+        string? kemPub = null;
+        if (!string.IsNullOrWhiteSpace(kemPubOpt))
+        {
+            kemPub = File.Exists(kemPubOpt.Trim()) ? (await File.ReadAllTextAsync(kemPubOpt.Trim(), ct).ConfigureAwait(false)).Trim() : kemPubOpt.Trim();
+        }
+
+        SignedFleetBundleEnvelope env = await FleetConfigSyncService.CreateSignedBundleAsync(layout, privPem, kemPub, ct).ConfigureAwait(false);
+        string syncUrl = $"{target.Trim().TrimEnd('/')}/__kite/fleet/sync";
+        byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(env, FleetJsonContext.Default.SignedFleetBundleEnvelope);
+
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        using var req = new HttpRequestMessage(HttpMethod.Post, syncUrl)
+        {
+            Content = new ByteArrayContent(jsonBytes)
+        };
+        req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            req.Headers.Add("X-Kite-Fleet-Token", token.Trim());
+        }
+
+        using HttpResponseMessage resp = await http.SendAsync(req, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            KiteConsole.WriteError(errConsole, $"Fleet sync rejected ({(int)resp.StatusCode}): {body}");
+            return 1;
+        }
+
+        KiteConsole.WriteSuccess(outConsole, $"Fleet bundle signed ({env.SigningSuite}) and applied to {syncUrl}: {body}");
         return 0;
     }
 }

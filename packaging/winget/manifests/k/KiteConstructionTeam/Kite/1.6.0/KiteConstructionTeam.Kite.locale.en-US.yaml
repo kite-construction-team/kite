@@ -1,0 +1,31 @@
+# Created following the Winget 1.9.0 manifest schema
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: KiteConstructionTeam.Kite
+PackageVersion: 1.6.0
+PackageLocale: en-US
+Publisher: Kite Construction Team
+PublisherUrl: https://github.com/kite-construction-team/kite
+PublisherSupportUrl: https://github.com/kite-construction-team/kite/issues
+PackageName: Kite Edge Server
+PackageUrl: https://github.com/kite-construction-team/kite
+License: MIT
+LicenseUrl: https://github.com/kite-construction-team/kite/blob/main/LICENSE
+ShortDescription: High-throughput .NET 10 edge web server, reverse proxy, TLS/ACME gateway, real-time pub-sub hub, and post-quantum distributed Wasm host.
+Description: |-
+  Kite v1.6.0 adds Cache Singleflight coalescing, AIMD/Vegas adaptive concurrency limiting, Fail2Ban-style AutoBan, inline per-site Wasmtime middleware, built-in Cron scheduler, HMAC-SHA384/ECDSA-P384 signed URLs, native SSE/WebSocket Pub-Sub hub, HTTP-to-gRPC JSON transcoding, MaxMind MMDB GeoIP routing/blocking, post-quantum signed Fleet Config Sync with auto-rollback, and HMAC-SHA384 alerting webhooks.
+Moniker: kite
+Tags:
+  - web-server
+  - reverse-proxy
+  - api-gateway
+  - wasm
+  - post-quantum
+  - pubsub
+  - grpc
+  - tls
+  - cli
+  - dotnet
+ReleaseNotesUrl: https://github.com/kite-construction-team/kite/releases/tag/v1.6.0
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

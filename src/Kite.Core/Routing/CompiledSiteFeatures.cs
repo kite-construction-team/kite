@@ -33,7 +33,13 @@ public enum PipelineActiveModules
     ForwardAuth = 1 << 10,
     FrebTracing = 1 << 11,
     W3COrJsonLogging = 1 << 12,
-    SuppressXContentTypeOptions = 1 << 13
+    SuppressXContentTypeOptions = 1 << 13,
+    AdaptiveConcurrency = 1 << 14,
+    AutoBan = 1 << 15,
+    SignedUrls = 1 << 16,
+    GeoIp = 1 << 17,
+    WasmMiddleware = 1 << 18,
+    GrpcTranscode = 1 << 19
 }
 
 /// <summary>
@@ -204,6 +210,12 @@ public sealed class CompiledSiteFeatures
         }
         if (effective.FailedRequestTracing.Enabled) activeModules |= PipelineActiveModules.FrebTracing;
         if (effective.W3CLoggingEnabled) activeModules |= PipelineActiveModules.W3COrJsonLogging;
+        if (effective.AdaptiveConcurrency.Enabled) activeModules |= PipelineActiveModules.AdaptiveConcurrency;
+        if (effective.AutoBan.Enabled) activeModules |= PipelineActiveModules.AutoBan;
+        if (effective.SignedUrls.Enabled) activeModules |= PipelineActiveModules.SignedUrls;
+        if (effective.GeoIp.Enabled) activeModules |= PipelineActiveModules.GeoIp;
+        if (effective.WasmMiddleware.Enabled && !string.IsNullOrWhiteSpace(effective.WasmMiddleware.ModulePath)) activeModules |= PipelineActiveModules.WasmMiddleware;
+        if (effective.GrpcTranscodeRoutes.Any(static r => r.Enabled)) activeModules |= PipelineActiveModules.GrpcTranscode;
 
         return new CompiledSiteFeatures
         {

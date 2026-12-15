@@ -125,6 +125,10 @@ public sealed class ServerConfig
     public DistributedStateConfig DistributedState { get; set; } = new();
     public MeshConfig Mesh { get; set; } = new();
     public GridConfig Grid { get; set; } = new();
+    public RealtimeHubConfig RealtimeHub { get; set; } = new();
+    public List<ScheduledJobConfig> Schedules { get; set; } = [];
+    public FleetSyncConfig FleetSync { get; set; } = new();
+    public AlertingConfig Alerting { get; set; } = new();
     public List<EdgePluginConfig> EdgePlugins { get; set; } = [];
     public SiteFeaturesConfig Features { get; set; } = new() { InheritServerDefaults = false };
 }
@@ -385,6 +389,12 @@ public sealed class SiteFeaturesConfig
     public EdgeWafConfig EdgeWaf { get; set; } = new();
     public List<SiteRouteRuleConfig> Routes { get; set; } = [];
     public ForwardAuthConfig ForwardAuth { get; set; } = new();
+    public AdaptiveConcurrencyConfig AdaptiveConcurrency { get; set; } = new();
+    public AutoBanConfig AutoBan { get; set; } = new();
+    public SignedUrlConfig SignedUrls { get; set; } = new();
+    public GeoIpConfig GeoIp { get; set; } = new();
+    public WasmMiddlewareConfig WasmMiddleware { get; set; } = new();
+    public List<GrpcTranscodeRuleConfig> GrpcTranscodeRoutes { get; set; } = [];
 }
 
 public sealed class SiteCompressionConfig
@@ -404,6 +414,7 @@ public sealed class SiteCachingConfig
     public int MaxCacheBodyBytes { get; set; } = 4 * 1024 * 1024;
     public int MaxCacheSizeMegabytes { get; set; } = 500;
     public long FlushGeneration { get; set; } = 1;
+    public bool EnableSingleflightCoalescing { get; set; } = true;
 }
 
 public sealed class SiteHstsConfig
@@ -756,4 +767,133 @@ public sealed class EdgePluginConfig
     public string? TypeName { get; set; }
     public int Order { get; set; } = 100;
     public Dictionary<string, string> Settings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>Adaptive AIMD/Vegas concurrency limiter shedding overload cleanly when backend latency rises.</summary>
+public sealed class AdaptiveConcurrencyConfig
+{
+    public bool Enabled { get; set; } = false;
+    public int InitialLimit { get; set; } = 32;
+    public int MinLimit { get; set; } = 4;
+    public int MaxLimit { get; set; } = 1024;
+    public double TargetLatencyMs { get; set; } = 150.0;
+    public double BackoffRatio { get; set; } = 0.75;
+    public int RetryAfterSeconds { get; set; } = 2;
+}
+
+/// <summary>Fail2Ban-style dynamic auto-ban engine integrated with WAF, Auth 401/403 bursts, and rate limiting.</summary>
+public sealed class AutoBanConfig
+{
+    public bool Enabled { get; set; } = false;
+    public int StrikeThreshold { get; set; } = 5;
+    public int StrikeWindowSeconds { get; set; } = 60;
+    public int BanDurationSeconds { get; set; } = 300;
+    public bool CountWafBlocks { get; set; } = true;
+    public bool CountAuthFailures { get; set; } = true;
+    public bool CountRateLimitRejections { get; set; } = true;
+    public List<string> ExemptIps { get; set; } = [];
+}
+
+/// <summary>Signed expiring URL validator using HMAC-SHA384 or ECDSA-P384 tokens (<c>?exp=...&amp;sig=...</c>).</summary>
+public sealed class SignedUrlConfig
+{
+    public bool Enabled { get; set; } = false;
+    public List<string> ProtectedPathPrefixes { get; set; } = ["/downloads", "/private"];
+    public string? HmacSecret { get; set; }
+    public string? EcdsaP384PublicKeyPem { get; set; }
+    public string ExpiresQueryParam { get; set; } = "exp";
+    public string SignatureQueryParam { get; set; } = "sig";
+    public bool BindClientIp { get; set; } = false;
+}
+
+/// <summary>Local MaxMind MMDB &amp; CIDR GeoIP lookup injecting <c>X-Kite-Country</c>/<c>X-Kite-ASN</c> and country policies.</summary>
+public sealed class GeoIpConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string? MmdbDatabasePath { get; set; }
+    public bool InjectHeaders { get; set; } = true;
+    public List<string> BlockedCountries { get; set; } = [];
+    public List<string> AllowedCountries { get; set; } = [];
+    public int DenyStatusCode { get; set; } = 451;
+    public Dictionary<string, string> CidrCountryOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>Inline per-site Wasmtime middleware executing inside the HTTP pipeline with zero restart on file updates.</summary>
+public sealed class WasmMiddlewareConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string ModulePath { get; set; } = "";
+    public List<string> PathPrefixes { get; set; } = ["/"];
+    public int MaxMemoryMb { get; set; } = 16;
+    public ulong MaxFuel { get; set; } = 10_000_000;
+    public int MaxExecutionMs { get; set; } = 100;
+    public GridCapabilityPolicy Capabilities { get; set; } = new();
+}
+
+/// <summary>Built-in SSE and WebSocket Pub-Sub hub (<c>/__kite/realtime/*</c>) for massive edge fan-out.</summary>
+public sealed class RealtimeHubConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string PathPrefix { get; set; } = "/__kite/realtime";
+    public string? PublishBearerToken { get; set; }
+    public int ReplayBufferPerTopic { get; set; } = 64;
+    public int MaxSubscribersPerTopic { get; set; } = 100_000;
+}
+
+/// <summary>Declarative REST/JSON to backend gRPC (HTTP/2) transcoding route rule.</summary>
+public sealed class GrpcTranscodeRuleConfig
+{
+    public string Id { get; set; } = "grpc-route-1";
+    public bool Enabled { get; set; } = true;
+    public string HttpMethod { get; set; } = "POST";
+    public string HttpPathPattern { get; set; } = "/v1/grpc";
+    public string GrpcService { get; set; } = "example.Service";
+    public string GrpcMethod { get; set; } = "Call";
+    public string UpstreamAddress { get; set; } = "http://127.0.0.1:50051";
+    public int TimeoutMilliseconds { get; set; } = 10_000;
+}
+
+/// <summary>Built-in cron scheduled job firing local webhooks or sandboxed Wasm workers.</summary>
+public sealed class ScheduledJobConfig
+{
+    public string Id { get; set; } = "job-1";
+    public bool Enabled { get; set; } = true;
+    public string Cron { get; set; } = "*/5 * * * *";
+    public string ActionType { get; set; } = "webhook";
+    public string Target { get; set; } = "";
+    public string HttpMethod { get; set; } = "POST";
+    public string? PayloadJson { get; set; }
+    public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>Signed fleet configuration synchronization using hybrid ECDSA-P384 + ML-DSA-87 and optional ML-KEM-1024 sealing.</summary>
+public sealed class FleetSyncConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string Role { get; set; } = "Follower";
+    public string EndpointPath { get; set; } = "/__kite/fleet";
+    public string? SharedAuthToken { get; set; }
+    public string? SigningPrivateKeyPem { get; set; }
+    public List<string> TrustedPrimaryPublicKeys { get; set; } = [];
+    public List<string> FollowerUrls { get; set; } = [];
+    public bool AutoRollbackOnFailedValidation { get; set; } = true;
+}
+
+/// <summary>Built-in operational alerting rules firing HMAC-SHA384 signed JSON webhooks.</summary>
+public sealed class AlertingConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string? WebhookSecret { get; set; }
+    public List<AlertRuleConfig> Rules { get; set; } = [];
+}
+
+public sealed class AlertRuleConfig
+{
+    public string Id { get; set; } = "alert-1";
+    public bool Enabled { get; set; } = true;
+    /// <summary>Trigger type: <c>5xx_spike</c>, <c>cert_expiry</c>, <c>pool_rapid_fail</c>, <c>upstream_circuit_open</c>.</summary>
+    public string Trigger { get; set; } = "5xx_spike";
+    public double Threshold { get; set; } = 5.0;
+    public int CooldownSeconds { get; set; } = 300;
+    public string WebhookUrl { get; set; } = "";
 }

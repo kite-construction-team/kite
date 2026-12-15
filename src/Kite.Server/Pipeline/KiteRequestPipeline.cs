@@ -7,10 +7,13 @@ using System.Text;
 using Kite.Core.Memory;
 using Kite.Core.Models;
 using Kite.Core.Routing;
+using Kite.Core.Storage;
+using Kite.Server.Hosting;
 using Kite.Server.HttpModules;
 using Kite.Server.Observability;
 using Kite.Server.Plugins;
 using Kite.Server.Pools;
+using Kite.Server.Realtime;
 using Kite.Server.State;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.StaticFiles;
@@ -184,6 +187,12 @@ public sealed class KiteRequestPipeline : IDisposable
     private readonly Func<IDistributedEdgeState?>? _distributedStateAccessor;
     private readonly EdgePluginHost? _pluginHost;
     private readonly Func<int, string, string?>? _meshPeerResolver;
+    private readonly KiteHomeLayout? _layout;
+    private readonly RequestCoalescer _singleflight = new();
+    private readonly AdaptiveConcurrencyLimiter _adaptiveConcurrency = new();
+    private readonly EdgeAutoBanEngine _autoBan;
+    private readonly InlineWasmMiddlewareHost _wasmMiddleware = new();
+    private readonly EdgeRealtimePubSubHub _realtimeHub = new();
     private readonly HttpMessageInvoker _fallbackMeshInvoker = new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
@@ -215,12 +224,14 @@ public sealed class KiteRequestPipeline : IDisposable
         Action<string, string>? jsonLogSink = null,
         Func<IDistributedEdgeState?>? distributedStateAccessor = null,
         EdgePluginHost? pluginHost = null,
-        Func<int, string, string?>? meshPeerResolver = null)
+        Func<int, string, string?>? meshPeerResolver = null,
+        KiteHomeLayout? layout = null)
     {
         _routeTableAccessor = routeTableAccessor;
         _poolAccessor = poolAccessor;
         _timeProvider = timeProvider ?? TimeProvider.System;
         _outputCache = new KiteOutputCacheModule(_timeProvider);
+        _autoBan = new EdgeAutoBanEngine(_timeProvider);
         _w3cLogSink = w3cLogSink;
         _jsonLogSink = jsonLogSink;
         _frebSink = frebSink;
@@ -229,7 +240,14 @@ public sealed class KiteRequestPipeline : IDisposable
         _distributedStateAccessor = distributedStateAccessor;
         _pluginHost = pluginHost;
         _meshPeerResolver = meshPeerResolver;
+        _layout = layout;
     }
+
+    public RequestCoalescer Singleflight => _singleflight;
+    public AdaptiveConcurrencyLimiter AdaptiveConcurrency => _adaptiveConcurrency;
+    public EdgeAutoBanEngine AutoBan => _autoBan;
+    public InlineWasmMiddlewareHost WasmMiddleware => _wasmMiddleware;
+    public EdgeRealtimePubSubHub RealtimeHub => _realtimeHub;
 
     public IReadOnlyCollection<string> GetTrackedSiteIds() => _siteTelemetry.Keys.ToList();
 
@@ -437,6 +455,19 @@ public sealed class KiteRequestPipeline : IDisposable
                 IsObservabilityEndpointRequest(requestPath, obs))
             {
                 return HandleObservabilityAsync(
+                    context,
+                    startTimestamp,
+                    rawHost,
+                    localPort,
+                    requestPath,
+                    routeTable,
+                    activity);
+            }
+
+            if (requestPath.StartsWith("/__kite/", StringComparison.OrdinalIgnoreCase) &&
+                (routeTable.ServerConfig.RealtimeHub.Enabled || routeTable.ServerConfig.FleetSync.Enabled))
+            {
+                return HandleInternalEdgeEndpointsAsync(
                     context,
                     startTimestamp,
                     rawHost,
@@ -1309,6 +1340,103 @@ public sealed class KiteRequestPipeline : IDisposable
 
         try
         {
+            string clientIp = context.Connection.RemoteIpAddress?.ToString() ?? "127.0.0.1";
+            IDistributedEdgeState? distState = _distributedStateAccessor?.Invoke();
+
+            // 4b. AutoBan (Fail2Ban) check
+            if ((flags & PipelineActiveModules.AutoBan) != 0)
+            {
+                (bool banned, int retryAfterBan) = await _autoBan
+                    .CheckBanAsync(clientIp, effective.AutoBan, distState, context.RequestAborted)
+                    .ConfigureAwait(false);
+                if (banned)
+                {
+                    context.Response.Headers["X-Kite-AutoBan"] = "active";
+                    context.Response.Headers["Retry-After"] = retryAfterBan.ToString();
+                    frebScope?.RecordStage("AutoBan", "403 Banned");
+                    await WriteErrorOrCustomPageAsync(
+                        context,
+                        site,
+                        compiledFeatures,
+                        StatusCodes.Status403Forbidden,
+                        "Forbidden",
+                        "Client IP is temporarily banned due to repeated security violations.").ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // 4c. GeoIP lookup, header injection & country access control
+            if ((flags & PipelineActiveModules.GeoIp) != 0)
+            {
+                GeoIpLookupResult geo = GeoIpDatabaseReader.Lookup(context.Connection.RemoteIpAddress, effective.GeoIp);
+                if (effective.GeoIp.InjectHeaders)
+                {
+                    if (!string.IsNullOrEmpty(geo.CountryCode))
+                    {
+                        context.Request.Headers["X-Kite-Country"] = geo.CountryCode;
+                        context.Response.Headers["X-Kite-Country"] = geo.CountryCode;
+                    }
+                    if (!string.IsNullOrEmpty(geo.Asn))
+                    {
+                        context.Request.Headers["X-Kite-ASN"] = geo.Asn;
+                        context.Response.Headers["X-Kite-ASN"] = geo.Asn;
+                    }
+                }
+                if (!GeoIpDatabaseReader.IsAllowedByPolicy(geo, effective.GeoIp, out string? geoDenyReason))
+                {
+                    int denyCode = Math.Clamp(effective.GeoIp.DenyStatusCode, 400, 499);
+                    frebScope?.RecordStage("GeoIpPolicy", $"{denyCode} Blocked");
+                    await WriteErrorOrCustomPageAsync(
+                        context,
+                        site,
+                        compiledFeatures,
+                        denyCode,
+                        "Geo-Restricted",
+                        geoDenyReason ?? "Access blocked by GeoIP policy.").ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            // 4d. Expiring Signed URL validation (HMAC-SHA384 / ECDSA-P384)
+            if ((flags & PipelineActiveModules.SignedUrls) != 0 &&
+                !SignedUrlValidator.Validate(context, effective.SignedUrls, _timeProvider, out string? sigErr))
+            {
+                frebScope?.RecordStage("SignedUrlValidation", "403 Rejected");
+                await WriteErrorOrCustomPageAsync(
+                    context,
+                    site,
+                    compiledFeatures,
+                    StatusCodes.Status403Forbidden,
+                    "Forbidden",
+                    sigErr ?? "Invalid or expired signed URL.").ConfigureAwait(false);
+                return;
+            }
+
+            // 4e. Adaptive AIMD/Vegas concurrency limiter
+            AdaptiveConcurrencyLimiter.Lease adaptiveLease = default;
+            bool hasAdaptiveLease = false;
+            if ((flags & PipelineActiveModules.AdaptiveConcurrency) != 0)
+            {
+                if (!_adaptiveConcurrency.TryAcquire(site.Id, effective.AdaptiveConcurrency, out adaptiveLease, out int currentLim))
+                {
+                    context.Response.Headers["Retry-After"] = Math.Max(1, effective.AdaptiveConcurrency.RetryAfterSeconds).ToString();
+                    context.Response.Headers["X-Kite-Concurrency-Limit"] = currentLim.ToString();
+                    frebScope?.RecordStage("AdaptiveConcurrency", "503 Load Shed");
+                    await WriteErrorOrCustomPageAsync(
+                        context,
+                        site,
+                        compiledFeatures,
+                        StatusCodes.Status503ServiceUnavailable,
+                        "Service Unavailable",
+                        $"Adaptive concurrency limit ({currentLim}) reached; shedding load.").ConfigureAwait(false);
+                    return;
+                }
+                hasAdaptiveLease = true;
+                context.Response.Headers["X-Kite-Concurrency-Limit"] = adaptiveLease.LimitSnapshot.ToString();
+            }
+
+            try
+            {
             // 5. URL Rewrite & Canonical Redirects
             if ((flags & PipelineActiveModules.UrlRewriteOrRedirect) != 0)
             {
@@ -1396,6 +1524,10 @@ public sealed class KiteRequestPipeline : IDisposable
                 {
                     context.Response.Headers["WWW-Authenticate"] = wwwAuth;
                 }
+                if ((flags & PipelineActiveModules.AutoBan) != 0 && effective.AutoBan.CountAuthFailures)
+                {
+                    await _autoBan.RecordStrikeAsync(clientIp, "auth_401", effective.AutoBan, distState, context.RequestAborted).ConfigureAwait(false);
+                }
                 frebScope?.RecordStage("AuthenticateRequest", "401 Unauthorized");
                 await WriteErrorOrCustomPageAsync(
                     context,
@@ -1435,6 +1567,34 @@ public sealed class KiteRequestPipeline : IDisposable
                 frebScope?.RecordStage("ForwardAuth");
             }
             frebScope?.RecordStage("AuthenticateRequest");
+
+            // 7a. Inline per-site Wasmtime Middleware (zero restart hot-reload)
+            if ((flags & PipelineActiveModules.WasmMiddleware) != 0)
+            {
+                bool handledByWasm = await _wasmMiddleware
+                    .TryExecuteAsync(context, effective.WasmMiddleware, context.RequestAborted)
+                    .ConfigureAwait(false);
+                if (handledByWasm)
+                {
+                    frebScope?.RecordStage("InlineWasmMiddleware", "Responded");
+                    return;
+                }
+                requestPath = context.Request.Path.Value ?? "/";
+                frebScope?.RecordStage("InlineWasmMiddleware", "Continue");
+            }
+
+            // 7a2. Declarative HTTP/JSON -> gRPC HTTP/2 Transcoding
+            if ((flags & PipelineActiveModules.GrpcTranscode) != 0)
+            {
+                bool handledByGrpc = await GrpcJsonTranscoder
+                    .TryTranscodeAsync(context, effective.GrpcTranscodeRoutes, httpClientOverride: null, context.RequestAborted)
+                    .ConfigureAwait(false);
+                if (handledByGrpc)
+                {
+                    frebScope?.RecordStage("GrpcJsonTranscode", "Completed");
+                    return;
+                }
+            }
 
             // 7b. Fault Injection & Chaos Testing (after auth gates, before upstream dispatch)
             if (matchedRoute?.FaultInjection is { Enabled: true } fi)
@@ -1564,6 +1724,14 @@ public sealed class KiteRequestPipeline : IDisposable
             }
 
             frebScope?.RecordStage("ExecuteRequestHandler");
+            }
+            finally
+            {
+                if (hasAdaptiveLease)
+                {
+                    adaptiveLease.Complete(backendError: context.Response.StatusCode >= 500);
+                }
+            }
         }
         finally
         {
@@ -2705,9 +2873,41 @@ public sealed class KiteRequestPipeline : IDisposable
         return provider;
     }
 
+    private async Task HandleInternalEdgeEndpointsAsync(
+        HttpContext context,
+        long startTimestamp,
+        string rawHost,
+        int localPort,
+        string requestPath,
+        HostRouteTable routeTable,
+        Activity? activity)
+    {
+        try
+        {
+            if (routeTable.ServerConfig.RealtimeHub.Enabled &&
+                await _realtimeHub.TryHandleRequestAsync(context, routeTable.ServerConfig.RealtimeHub).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            if (routeTable.ServerConfig.FleetSync.Enabled && _layout is not null &&
+                await FleetConfigSyncService.TryHandleRequestAsync(context, _layout, routeTable.ServerConfig.FleetSync).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            context.Response.StatusCode = StatusCodes.Status404NotFound;
+        }
+        finally
+        {
+            FinalizeRequest(context, startTimestamp, null, null, rawHost, localPort, requestPath, routeTable, activity, null);
+        }
+    }
+
     public void Dispose()
     {
         _outputCache.Dispose();
+        _wasmMiddleware.Dispose();
         _fallbackMeshInvoker.Dispose();
     }
 }

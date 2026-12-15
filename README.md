@@ -30,20 +30,20 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 Release archives are self-contained and bundle both **`kite`** (the CLI) and **`kite-server`** (`Kite.Server`). You do not need a `.NET 10` runtime installed on the target machine.
 
 ### Windows
-- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.5.0)):
+- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.6.0)):
   ```powershell
   winget install KiteConstructionTeam.Kite
   ```
 - **Portable `.zip` archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
-  Download `kite-v1.5.0-win-x64.zip` (or `kite-v1.5.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
+  Download `kite-v1.6.0-win-x64.zip` (or `kite-v1.6.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
 
 ### macOS
 - **Release archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
   ```bash
   # Apple Silicon (swap osx-arm64 for osx-x64 on Intel Macs)
-  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.5.0/kite-v1.5.0-osx-arm64.tar.gz
+  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.6.0/kite-v1.6.0-osx-arm64.tar.gz
   mkdir -p ~/.local/share/kite/app ~/.local/bin
-  tar -xzf kite-v1.5.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
+  tar -xzf kite-v1.6.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
   ln -sf ~/.local/share/kite/app/kite ~/.local/bin/kite
   ln -sf ~/.local/share/kite/app/Kite.Server ~/.local/bin/kite-server
   ```
@@ -1009,6 +1009,23 @@ kite grid status --home ./node-eu-1
 kite grid disable --home ./node-eu-1
 ```
 
+### Edge Intelligence, Real-Time & Fleet Control (`v1.6.0`)
+- **Resilience & Load Shedding**:
+  - **Cache Singleflight (`caching.enableSingleflightCoalescing`)**: Coalesces concurrent cache misses so only one leader request hits upstream while followers share the result.
+  - **Adaptive Concurrency Limiter (`adaptiveConcurrency`)**: AIMD/Vegas limiter adjusting concurrency dynamically from live p99/EWMA latency (`503` + `Retry-After` + `X-Kite-Concurrency-Limit`).
+  - **Fail2Ban AutoBan (`autoBan`)**: Auto-bans client IPs triggering repeated WAF blocks, `401`/`403` auth failures, or rate-limit bursts (syncable across nodes via Redis `distributedState`).
+- **Programmable Edge**:
+  - **Inline Wasm Middleware (`wasmMiddleware`)**: Runs Wasmtime directly inside a site's HTTP pipeline with zero-restart file hot reload (`X-Kite-Middleware-Action: continue` mutates headers/paths; otherwise short-circuits).
+  - **Built-in Cron Scheduler (`schedules` in `server.json`)**: Standard 5-field cron firing HTTP webhooks or local `.wasm` jobs without OS cron.
+  - **Signed Expiring URLs (`signedUrls` + `kite sign-url`)**: Constant-time **HMAC-SHA384** or **ECDSA-P384** expiring download URLs (`?exp=...&sig=...`) with optional client-IP binding.
+- **Real-Time & Protocols**:
+  - **Native SSE & WebSocket Pub-Sub Hub (`realtimeHub`)**: Built-in `/__kite/realtime/subscribe` (SSE + `Last-Event-ID` replay), `/__kite/realtime/ws` (WebSocket), and Bearer-authenticated `POST /__kite/realtime/publish` with wildcard topic routing.
+  - **HTTP-to-gRPC JSON Transcoding (`grpcTranscodeRoutes`)**: Translates declarative REST paths (`/v1/users/{id}`) into HTTP/2 gRPC frames (`application/grpc+json`) and maps `grpc-status` trailers back to HTTP status codes.
+  - **GeoIP MMDB & CIDR Policy (`geoIp`)**: Pure-.NET MaxMind `.mmdb` binary reader + CIDR overrides injecting `X-Kite-Country`/`X-Kite-ASN` and enforcing country allow/block lists.
+- **Fleet & Operations**:
+  - **Signed Fleet Config Sync (`fleetSync` + `kite fleet push`)**: Pushes `ECDSA-P384 + ML-DSA-87` signed (and optionally `ECDH-P384 + ML-KEM-1024` sealed) config bundles to followers with automatic rollback if post-apply validation fails.
+  - **Operational Alerting Webhooks (`alerting`)**: Evaluates `5xx_spike`, `cert_expiry`, `pool_rapid_fail`, and `upstream_circuit_open` rules with cooldown deduplication and fires `HMAC-SHA384` signed JSON webhooks.
+
 ---
 
 ## CLI Reference & Troubleshooting
@@ -1040,6 +1057,8 @@ kite grid disable --home ./node-eu-1
 | `kite import --format <nginx\|caddy\|iis> --file <path> [--apply] [--home <path>]` | Convert Nginx, Caddy, or IIS configs into `KITE_HOME` |
 | `kite grid <enable\|disable\|status\|coordinator\|deploy\|map\|new\|nodes\|test\|keygen>` | Opt-in distributed sandboxed Wasm HTTP compute coordinator, map-reduce fan-out, worker scaffolding, post-quantum signing, and local sandbox runner |
 | `kite upgrade [--version <latest\|x.y.z>] [--check] [--from-archive <zip>] [--verify-key <pub>] [--restart-service]` | Verify (SHA-256 + `ECDSA-P384 + ML-DSA-87`) and atomically swap Kite binaries with rollback |
+| `kite sign-url <path> --secret <hmac> [--ecdsa-key <p384.pem>] [--expires 3600] [--method GET] [--ip <ip>]` | Generate an expiring HMAC-SHA384 or ECDSA-P384 signed URL |
+| `kite fleet push --target <url> --sign-key <pem> [--token <secret>] [--kem-key <pub>] [--home <path>]` | Sign (and optionally ML-KEM-1024 seal) and push a fleet config bundle to a follower node |
 
 ### Quick Triage Checklist
 1. **Edited a JSON file and nothing happened?** Run `kite paths` (or check the `KITE_HOME:` path in Studio's footer) to make sure you edited the directory the server is actually watching.
