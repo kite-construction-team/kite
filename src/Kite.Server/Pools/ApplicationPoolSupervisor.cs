@@ -410,6 +410,7 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
     {
         long virtualMem = 0;
         double cpuPct = 0.0;
+        long? sampledWorkingSet = null;
         var threads = new List<WorkerThreadInfo>(8);
 
         try
@@ -424,6 +425,10 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
                 if (proc is not null && !proc.HasExited)
                 {
                     virtualMem = proc.VirtualMemorySize64;
+                    if (slot.Worker.HostingMode == WorkloadHostingMode.OutOfProcessProxy)
+                    {
+                        sampledWorkingSet = proc.WorkingSet64;
+                    }
                     TimeSpan currentCpu = proc.TotalProcessorTime;
                     cpuPct = slot.SampleCpuPercent(currentCpu, nowTicks);
 
@@ -450,7 +455,7 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
                         {
                         }
                     }
-                    slot.UpdateCachedTelemetry(fresh, virtualMem, cpuPct);
+                    slot.UpdateCachedTelemetry(fresh, virtualMem, cpuPct, sampledWorkingSet);
                     threads = fresh;
                 }
             }
@@ -459,6 +464,7 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
                 threads = cachedThreads;
                 virtualMem = slot.CachedVirtualMemoryBytes;
                 cpuPct = slot.CachedCpuPercent;
+                sampledWorkingSet = slot.CachedWorkingSetBytes;
             }
         }
         catch
@@ -475,7 +481,7 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
             TransportAddress = slot.Worker.TransportAddress,
             HostingMode = slot.Worker.HostingMode,
             StartedAtUtc = slot.Worker.StartedAtUtc,
-            MemoryBytes = slot.Worker.GetWorkingSetBytes(),
+            MemoryBytes = sampledWorkingSet ?? slot.Worker.GetWorkingSetBytes(),
             VirtualMemoryBytes = virtualMem,
             CpuUsagePercent = cpuPct,
             RequestsServed = Interlocked.Read(ref slot.RequestsServed),
@@ -1089,6 +1095,7 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
 
         public long CachedVirtualMemoryBytes { get; private set; }
         public double CachedCpuPercent { get; private set; }
+        public long? CachedWorkingSetBytes { get; private set; }
 
         public bool ShouldRefreshThreads(long nowTicks, out List<WorkerThreadInfo> cached)
         {
@@ -1100,7 +1107,7 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
                 return false;
             }
 
-            if (Stopwatch.GetElapsedTime(_lastThreadSampleTicks, nowTicks).TotalMilliseconds >= 1500)
+            if (Stopwatch.GetElapsedTime(_lastThreadSampleTicks, nowTicks).TotalMilliseconds >= 5000)
             {
                 _lastThreadSampleTicks = nowTicks;
                 return true;
@@ -1109,11 +1116,15 @@ public sealed class ApplicationPoolSupervisor : IAsyncDisposable
             return false;
         }
 
-        public void UpdateCachedTelemetry(List<WorkerThreadInfo> fresh, long virtualMem, double cpuPct)
+        public void UpdateCachedTelemetry(List<WorkerThreadInfo> fresh, long virtualMem, double cpuPct, long? workingSetBytes = null)
         {
             _cachedThreads = fresh;
             CachedVirtualMemoryBytes = virtualMem;
             CachedCpuPercent = cpuPct;
+            if (workingSetBytes.HasValue)
+            {
+                CachedWorkingSetBytes = workingSetBytes;
+            }
         }
 
         public double SampleCpuPercent(TimeSpan totalCpuTime, long nowTicks)

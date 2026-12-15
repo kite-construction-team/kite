@@ -52,7 +52,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.6.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.6.1";
     }
 
     public void SwitchWorkspace(string kiteHomePath)
@@ -107,7 +107,7 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         {
             try
             {
-                await Task.Delay(150).ConfigureAwait(false);
+                await Task.Delay(20).ConfigureAwait(false);
                 ManagementWorkspaceSnapshot snap = await _managementService.GetWorkspaceSnapshotAsync(CancellationToken.None).ConfigureAwait(false);
                 IReadOnlyList<InstanceDescriptor> bgFleet = await ListFleetInstancesAsync(CancellationToken.None).ConfigureAwait(false);
                 StringBuilder bgSb = KiteObjectPools.StringBuilderPool.Get();
@@ -268,6 +268,12 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             return await HandleTracesReplayApiAsync(requestBody, ct).ConfigureAwait(false);
         }
 
+        if (path.Equals("/api/edge/sign-url", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleEdgeSignUrlApiAsync(requestBody, ct).ConfigureAwait(false);
+        }
+
         if (path.Equals("/api/logs/stats", StringComparison.OrdinalIgnoreCase))
         {
             LogStoreStats stats = await LogStoreClient.GetStatsAsync(ct).ConfigureAwait(false);
@@ -360,9 +366,9 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         IReadOnlyList<string> recentSiteLogs = [];
         IReadOnlyList<FrebTraceRecord> recentFrebTraces = [];
 
-        if (scope == "config")
+        if (scope is "config" or "edge")
         {
-            // Only select a specific site in Config Matrix when entity is explicitly specified (otherwise Server Level)
+            // Only select a specific site in Config Matrix / Edge Intelligence when entity is explicitly specified (otherwise Server Level)
             if (!string.IsNullOrWhiteSpace(entity))
             {
                 selectedSite = workspace.Sites.FirstOrDefault(s => string.Equals(s.Config.Id, entity, StringComparison.OrdinalIgnoreCase))
@@ -972,6 +978,16 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
             case "/actions/grid-save":
                 return await HandleGridSaveActionAsync(form, ct).ConfigureAwait(false);
 
+            case "/actions/edge-resilience-save":
+            case "/actions/edge-security-save":
+            case "/actions/edge-wasm-save":
+            case "/actions/edge-grpc-save":
+            case "/actions/fleet-realtime-save":
+            case "/actions/fleet-schedule-save":
+            case "/actions/fleet-sync-save":
+            case "/actions/fleet-alert-save":
+                return await HandleEdgeIntelligencePostAsync(path, form, ct).ConfigureAwait(false);
+
             default:
                 return await HandleFeatureAndWorkerPostAsync(path, form, defaultScope, defaultEntity, defaultTab, ct).ConfigureAwait(false);
         }
@@ -1001,10 +1017,12 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         bool isLogsView = scope == "logs";
         bool isGridView = scope == "grid";
         bool isTracesView = scope == "traces";
-        bool isConfigView = !isLogsView && !isGridView && !isTracesView && (scope == "config" || (scope == "server" && string.Equals(tab, "settings", StringComparison.OrdinalIgnoreCase)));
-        bool isWorkersView = !isLogsView && !isGridView && !isTracesView && (scope == "workers" || (scope == "sites" && string.Equals(tab, "logs", StringComparison.OrdinalIgnoreCase)));
-        bool isSitesOrPoolsView = !isLogsView && !isGridView && !isTracesView && !isWorkersView && (scope is "sites" or "pools");
-        bool isDashboardView = !isLogsView && !isGridView && !isTracesView && !isConfigView && !isWorkersView && !isSitesOrPoolsView;
+        bool isEdgeView = scope == "edge";
+        bool isFleetView = scope == "fleet";
+        bool isConfigView = !isLogsView && !isGridView && !isTracesView && !isEdgeView && !isFleetView && (scope == "config" || (scope == "server" && string.Equals(tab, "settings", StringComparison.OrdinalIgnoreCase)));
+        bool isWorkersView = !isLogsView && !isGridView && !isTracesView && !isEdgeView && !isFleetView && (scope == "workers" || (scope == "sites" && string.Equals(tab, "logs", StringComparison.OrdinalIgnoreCase)));
+        bool isSitesOrPoolsView = !isLogsView && !isGridView && !isTracesView && !isEdgeView && !isFleetView && !isWorkersView && (scope is "sites" or "pools");
+        bool isDashboardView = !isLogsView && !isGridView && !isTracesView && !isEdgeView && !isFleetView && !isConfigView && !isWorkersView && !isSitesOrPoolsView;
 
         int onlineSitesCount = workspace.Sites.Count(s => s.EffectiveState == RuntimeResourceState.Started);
         int runningPoolsCount = workspace.Pools.Count(p => p.EffectiveState == RuntimeResourceState.Started);
@@ -1152,6 +1170,12 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         string navGridCls = isGridView
             ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
             : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+        string navEdgeCls = isEdgeView
+            ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
+        string navFleetCls = isFleetView
+            ? "flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container text-on-primary-container font-semibold font-body-md"
+            : "kite-nav-link flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface font-body-md";
 
         sb.Append($"""
             <aside class="fixed left-0 top-14 bottom-8 w-72 bg-surface-container-low/95 border-b border-surface-variant z-40 flex flex-col justify-between overflow-y-auto" style="border-right: 1px solid rgba(255,255,255,0.07);">
@@ -1191,6 +1215,14 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
                         <a href="/?scope=grid" class="{navGridCls}" data-path="kite-grid-compute">
                             <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><line x1="12" y1="8" x2="5" y2="16"/><line x1="12" y1="8" x2="19" y2="16"/><line x1="8" y1="19" x2="16" y2="19"/></svg>
                             <span>Kite Grid Compute</span>
+                        </a>
+                        <a href="/?scope=edge" class="{navEdgeCls}" data-path="edge-intelligence">
+                            <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                            <span>Edge Intelligence</span>
+                        </a>
+                        <a href="/?scope=fleet" class="{navFleetCls}" data-path="realtime-cron-fleet">
+                            <svg class="svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                            <span>Realtime, Cron &amp; Fleet</span>
                         </a>
                     </nav>
 
@@ -1301,6 +1333,14 @@ public sealed partial class KiteInMemoryHost : IAsyncDisposable
         else if (isTracesView)
         {
             RenderTracesWaterfallView(sb, workspace, liveTraces ?? []);
+        }
+        else if (isEdgeView)
+        {
+            RenderEdgeIntelligenceView(sb, workspace, selectedSite);
+        }
+        else if (isFleetView)
+        {
+            RenderRealtimeCronFleetView(sb, workspace);
         }
         else if (isDashboardView)
         {

@@ -1,11 +1,13 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Kite.Cli;
 using Kite.Core.Models;
 using Kite.Core.Routing;
 using Kite.Core.Serialization;
 using Kite.Core.Storage;
 using Kite.Grid;
+using Kite.Management.Web;
 using Kite.Server.Hosting;
 using Kite.Server.HttpModules;
 using Kite.Server.Pipeline;
@@ -220,6 +222,103 @@ public sealed class V16EdgeServerIntegrationTests
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task StudioV161_EdgeIntelligenceAndRealtimeCronFleetViews_PersistAll11FeaturesAndMintSignedUrls()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"kite-v161-studio-{Guid.NewGuid():N}");
+        var layout = new KiteHomeLayout(tempRoot);
+        layout.EnsureDirectoriesCreated();
+
+        try
+        {
+            await using var uiHost = new KiteInMemoryHost(layout);
+            await uiHost.StartAsync(seedDefaults: true);
+
+            // 1. Render Edge Intelligence view
+            InMemoryUiResponse edgeGet = await uiHost.SendAsync("GET", "/?scope=edge&entity=default-site");
+            Assert.Equal(200, edgeGet.StatusCode);
+            string edgeHtml = await new StreamReader(edgeGet.BodyStream).ReadToEndAsync();
+            Assert.Contains("Edge Intelligence &amp; Programmable Pipeline", edgeHtml);
+            Assert.Contains("Quick URL Signer (HMAC-SHA384)", edgeHtml);
+
+            // 2. Save Resilience (Singleflight + AdaptiveConcurrency + AutoBan) onto default-site
+            await PostFormAsync(uiHost, "/actions/edge-resilience-save?scope=edge&entity=default-site",
+                "targetSiteId=default-site&enableSingleflight=true&acEnabled=true&acInitialLimit=48&acMinLimit=4&acMaxLimit=512&acTargetLatencyMs=120&acBackoffRatio=0.7&autoBanEnabled=true&banStrikeThreshold=4&banStrikeWindowSeconds=60&banDurationSeconds=600&banCountWaf=true&banCountAuth=true&banExemptIps=10.0.0.1");
+
+            // 3. Save Signed URLs + GeoIP onto default-site
+            await PostFormAsync(uiHost, "/actions/edge-security-save?scope=edge&entity=default-site",
+                "targetSiteId=default-site&signedUrlsEnabled=true&signedPrefixes=%2Fdownloads&signedHmacSecret=studio-hmac-secret&geoIpEnabled=true&geoInjectHeaders=true&geoBlockedCountries=KP&geoCidrOverrides=198.51.100.0%2F24%3DDE%7CAS24940");
+
+            // 4. Mint a signed URL via Studio's /api/edge/sign-url and verify with SignedUrlValidator!
+            InMemoryUiResponse signResp = await PostFormAsync(uiHost, "/api/edge/sign-url",
+                "path=%2Fdownloads%2Frelease.zip&expiresSeconds=600&siteId=default-site");
+            string signJson = await new StreamReader(signResp.BodyStream).ReadToEndAsync();
+            using JsonDocument signDoc = JsonDocument.Parse(signJson);
+            Assert.True(signDoc.RootElement.GetProperty("ok").GetBoolean());
+            string mintedUrl = signDoc.RootElement.GetProperty("signedUrl").GetString()!;
+            Assert.Contains("exp=", mintedUrl);
+            Assert.Contains("sig=", mintedUrl);
+
+            // 5. Save Inline Wasm Middleware & add a gRPC transcode rule onto default-site
+            await PostFormAsync(uiHost, "/actions/edge-wasm-save?scope=edge&entity=default-site",
+                "targetSiteId=default-site&wasmEnabled=true&wasmModulePath=.%2Fedge.wasm&wasmPrefixes=%2Fapi&wasmMaxMemMb=32&wasmMaxFuel=15000000&wasmMaxExecutionMs=200&wasmAllowKv=true");
+            await PostFormAsync(uiHost, "/actions/edge-grpc-save?scope=edge&entity=default-site",
+                "targetSiteId=default-site&ruleAction=add&ruleId=users-get&httpMethod=GET&httpPathPattern=%2Fv1%2Fusers%2F%7Bid%7D&grpcService=users.Directory&grpcMethod=GetUser&upstreamAddress=http%3A%2F%2F127.0.0.1%3A50051");
+
+            // Verify all site-scoped saves persisted to default-site.site.json with inheritServerDefaults=false
+            (SiteConfig? savedSite, _) = await AtomicJsonStore.ReadWithHashAsync(layout.GetSiteConfigPath("default-site"), KiteJsonContext.Default.SiteConfig);
+            Assert.NotNull(savedSite);
+            Assert.False(savedSite!.Features.InheritServerDefaults);
+            Assert.True(savedSite.Features.AdaptiveConcurrency.Enabled);
+            Assert.Equal(48, savedSite.Features.AdaptiveConcurrency.InitialLimit);
+            Assert.True(savedSite.Features.AutoBan.Enabled);
+            Assert.True(savedSite.Features.SignedUrls.Enabled);
+            Assert.True(SignedUrlValidator.Validate(MakeCtx("GET", mintedUrl, "127.0.0.1"), savedSite.Features.SignedUrls, TimeProvider.System, out string? vErr), vErr);
+            Assert.True(savedSite.Features.GeoIp.Enabled);
+            Assert.Contains("KP", savedSite.Features.GeoIp.BlockedCountries);
+            Assert.True(savedSite.Features.WasmMiddleware.Enabled);
+            Assert.True(savedSite.Features.WasmMiddleware.Capabilities.AllowEphemeralKv);
+            Assert.Contains(savedSite.Features.GrpcTranscodeRoutes, r => r.Id == "users-get" && r.GrpcService == "users.Directory");
+
+            // 6. Render Realtime, Cron & Fleet view and save all 4 server-level features
+            InMemoryUiResponse fleetGet = await uiHost.SendAsync("GET", "/?scope=fleet");
+            Assert.Equal(200, fleetGet.StatusCode);
+            string fleetHtml = await new StreamReader(fleetGet.BodyStream).ReadToEndAsync();
+            Assert.Contains("Realtime Pub-Sub, Cron Schedules, Fleet Sync &amp; Alerts", fleetHtml);
+
+            await PostFormAsync(uiHost, "/actions/fleet-realtime-save?scope=fleet",
+                "rtEnabled=true&rtPathPrefix=%2F__kite%2Frealtime&rtPublishToken=pub-tok&rtReplayBuffer=128&rtMaxSubscribers=50000");
+            await PostFormAsync(uiHost, "/actions/fleet-schedule-save?scope=fleet",
+                "scheduleAction=add&jobId=nightly-warmup&cronExpr=0+3+*+*+*&actionType=webhook&httpMethod=POST&target=http%3A%2F%2F127.0.0.1%3A8080%2Fwarmup");
+            await PostFormAsync(uiHost, "/actions/fleet-sync-save?scope=fleet",
+                "fleetEnabled=true&fleetRole=Follower&fleetEndpointPath=%2F__kite%2Ffleet&fleetAuthToken=fleet-tok&fleetAutoRollback=true&fleetTrustedKeys=KGP2TESTKEY");
+            await PostFormAsync(uiHost, "/actions/fleet-alert-save?scope=fleet",
+                "alertAction=add&alertRuleId=spike-1&alertWebhookSecret=hook-sec&trigger=5xx_spike&threshold=10&cooldownSeconds=120&webhookUrl=http%3A%2F%2F127.0.0.1%3A9999%2Falert");
+
+            (ServerConfig? savedSrv, _) = await AtomicJsonStore.ReadWithHashAsync(layout.ServerConfigPath, KiteJsonContext.Default.ServerConfig);
+            Assert.NotNull(savedSrv);
+            Assert.True(savedSrv!.RealtimeHub.Enabled);
+            Assert.Equal(128, savedSrv.RealtimeHub.ReplayBufferPerTopic);
+            Assert.Contains(savedSrv.Schedules, s => s.Id == "nightly-warmup" && s.Cron == "0 3 * * *");
+            Assert.True(savedSrv.FleetSync.Enabled);
+            Assert.Contains("KGP2TESTKEY", savedSrv.FleetSync.TrustedPrimaryPublicKeys);
+            Assert.True(savedSrv.Alerting.Enabled);
+            Assert.Contains(savedSrv.Alerting.Rules, r => r.Id == "spike-1" && r.Trigger == "5xx_spike");
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static async Task<InMemoryUiResponse> PostFormAsync(KiteInMemoryHost host, string url, string formEncoded)
+    {
+        using var ms = new MemoryStream(Encoding.UTF8.GetBytes(formEncoded));
+        InMemoryUiResponse resp = await host.SendAsync("POST", url, ms, "application/x-www-form-urlencoded");
+        Assert.Equal(200, resp.StatusCode);
+        return resp;
     }
 
     private static DefaultHttpContext MakeCtx(string method, string pathAndQuery, string remoteIp)

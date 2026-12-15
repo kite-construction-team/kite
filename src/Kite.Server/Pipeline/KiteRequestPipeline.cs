@@ -136,9 +136,12 @@ public sealed class SiteRuntimeTelemetry
 
 public sealed class KiteRequestPipeline : IDisposable
 {
-    private sealed class ThreadCacheEntry(KiteRequestPipeline owner, ThreadTelemetrySlot slot)
+    private static long s_nextPipelineId;
+    private readonly long _pipelineId = Interlocked.Increment(ref s_nextPipelineId);
+
+    private sealed class ThreadCacheEntry(long ownerId, ThreadTelemetrySlot slot)
     {
-        public readonly KiteRequestPipeline Owner = owner;
+        public readonly long OwnerId = ownerId;
         public readonly ThreadTelemetrySlot Slot = slot;
     }
 
@@ -278,6 +281,8 @@ public sealed class KiteRequestPipeline : IDisposable
         return (h1, h2, h3);
     }
 
+    public long RecentTraceSequence => Interlocked.Read(ref _recentTraceSeq);
+
     public List<RequestTraceEntry> CaptureRecentTraces(int maxCount = 80)
     {
         long seq = Interlocked.Read(ref _recentTraceSeq);
@@ -411,13 +416,13 @@ public sealed class KiteRequestPipeline : IDisposable
     private ThreadTelemetrySlot GetThreadSlot()
     {
         ThreadCacheEntry? cached = t_threadCache;
-        if (cached is not null && ReferenceEquals(cached.Owner, this))
+        if (cached is not null && cached.OwnerId == _pipelineId)
         {
             return cached.Slot;
         }
 
         ThreadTelemetrySlot slot = _threadTelemetry.Value!;
-        t_threadCache = new ThreadCacheEntry(this, slot);
+        t_threadCache = new ThreadCacheEntry(_pipelineId, slot);
         return slot;
     }
 
@@ -2909,5 +2914,11 @@ public sealed class KiteRequestPipeline : IDisposable
         _outputCache.Dispose();
         _wasmMiddleware.Dispose();
         _fallbackMeshInvoker.Dispose();
+        foreach (SiteRuntimeTelemetry site in _siteTelemetry.Values)
+        {
+            site.ThreadCounters.Dispose();
+        }
+        _siteTelemetry.Clear();
+        _threadTelemetry.Dispose();
     }
 }

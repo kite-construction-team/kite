@@ -52,6 +52,10 @@ public sealed class KiteManagementService
     private ManagementWorkspaceSnapshot? _cachedSnapshot;
     private long _cachedAtTick;
     private long _cachedFingerprint;
+    private long _cachedConfigFingerprint;
+    private ServerConfig? _cachedServerConfig;
+    private IReadOnlyList<ApplicationPoolConfig>? _cachedPoolConfigs;
+    private IReadOnlyList<SiteConfig>? _cachedSiteConfigs;
 
     public KiteManagementService(KiteHomeLayout layout)
     {
@@ -64,7 +68,11 @@ public sealed class KiteManagementService
     public KiteHomeLayout Layout => _layout;
     public ConfigSnapshotHistoryService History { get; }
 
-    public void InvalidateCache() => Interlocked.Exchange(ref _cachedAtTick, 0);
+    public void InvalidateCache()
+    {
+        Interlocked.Exchange(ref _cachedAtTick, 0);
+        Interlocked.Exchange(ref _cachedConfigFingerprint, 0);
+    }
 
     public async ValueTask EnsureDefaultWorkspaceSeededAsync(CancellationToken ct = default)
     {
@@ -152,7 +160,8 @@ public sealed class KiteManagementService
     public async ValueTask<ManagementWorkspaceSnapshot> GetWorkspaceSnapshotAsync(CancellationToken ct = default)
     {
         long nowTick = Environment.TickCount64;
-        long currentFingerprint = ComputeFilesystemTimestampFingerprint();
+        long configFingerprint = ComputeConfigTimestampFingerprint();
+        long currentFingerprint = (configFingerprint * 31) + File.GetLastWriteTimeUtc(_layout.ServerStatusPath).Ticks;
         if (_cachedSnapshot is { } cached &&
             (cached.IsServerOnline || !File.Exists(_layout.ServerStatusPath)) &&
             nowTick - Volatile.Read(ref _cachedAtTick) < 1000 &&
@@ -161,93 +170,122 @@ public sealed class KiteManagementService
             return cached;
         }
 
-        var (serverCfg, _) = await AtomicJsonStore.ReadWithHashAsync(
-            _layout.ServerConfigPath,
-            KiteJsonContext.Default.ServerConfig,
-            ct).ConfigureAwait(false);
-        serverCfg ??= new ServerConfig();
+        ServerConfig serverCfg;
+        IReadOnlyList<ApplicationPoolConfig> poolConfigs;
+        IReadOnlyList<SiteConfig> siteConfigs;
 
-        var (serverStatus, _) = await AtomicJsonStore.ReadWithHashAsync(
+        if (_cachedServerConfig is not null &&
+            _cachedPoolConfigs is not null &&
+            _cachedSiteConfigs is not null &&
+            configFingerprint == Volatile.Read(ref _cachedConfigFingerprint))
+        {
+            serverCfg = _cachedServerConfig;
+            poolConfigs = _cachedPoolConfigs;
+            siteConfigs = _cachedSiteConfigs;
+        }
+        else
+        {
+            var (loadedServerCfg, _) = await AtomicJsonStore.ReadWithHashAsync(
+                _layout.ServerConfigPath,
+                KiteJsonContext.Default.ServerConfig,
+                ct).ConfigureAwait(false);
+            serverCfg = loadedServerCfg ?? new ServerConfig();
+
+            var poolsById = new Dictionary<string, (ApplicationPoolConfig Config, string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
+            if (Directory.Exists(_layout.PoolsConfigDirectory))
+            {
+                foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern).OrderBy(f => f))
+                {
+                    if (!KiteHomeLayout.IsPoolConfigFile(file))
+                    {
+                        continue;
+                    }
+
+                    var (poolCfg, _) = await AtomicJsonStore.ReadWithHashAsync(
+                        file,
+                        KiteJsonContext.Default.ApplicationPoolConfig,
+                        ct).ConfigureAwait(false);
+
+                    if (poolCfg is not null)
+                    {
+                        DateTime writeUtc = File.GetLastWriteTimeUtc(file);
+                        string canonicalPath = _layout.GetPoolConfigPath(poolCfg.Id);
+                        if (!poolsById.TryGetValue(poolCfg.Id, out var prevPool) ||
+                            KiteHomeLayout.ShouldPreferConfigFile(prevPool.FilePath, prevPool.LastWriteUtc, file, writeUtc, canonicalPath))
+                        {
+                            poolsById[poolCfg.Id] = (poolCfg, file, writeUtc);
+                        }
+                    }
+                }
+            }
+            poolConfigs = poolsById.Values
+                .OrderBy(static e => e.Config.Id, StringComparer.OrdinalIgnoreCase)
+                .Select(static e => e.Config)
+                .ToList();
+
+            var sitesById = new Dictionary<string, (SiteConfig Config, string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
+            if (Directory.Exists(_layout.SitesConfigDirectory))
+            {
+                foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern).OrderBy(f => f))
+                {
+                    if (!KiteHomeLayout.IsSiteConfigFile(file))
+                    {
+                        continue;
+                    }
+
+                    var (siteCfg, _) = await AtomicJsonStore.ReadWithHashAsync(
+                        file,
+                        KiteJsonContext.Default.SiteConfig,
+                        ct).ConfigureAwait(false);
+
+                    if (siteCfg is not null)
+                    {
+                        DateTime writeUtc = File.GetLastWriteTimeUtc(file);
+                        string canonicalPath = _layout.GetSiteConfigPath(siteCfg.Id);
+                        if (!sitesById.TryGetValue(siteCfg.Id, out var prevSite) ||
+                            KiteHomeLayout.ShouldPreferConfigFile(prevSite.FilePath, prevSite.LastWriteUtc, file, writeUtc, canonicalPath))
+                        {
+                            sitesById[siteCfg.Id] = (siteCfg, file, writeUtc);
+                        }
+                    }
+                }
+            }
+            siteConfigs = sitesById.Values
+                .OrderBy(static e => e.Config.Id, StringComparer.OrdinalIgnoreCase)
+                .Select(static e => e.Config)
+                .ToList();
+
+            _cachedServerConfig = serverCfg;
+            _cachedPoolConfigs = poolConfigs;
+            _cachedSiteConfigs = siteConfigs;
+            Volatile.Write(ref _cachedConfigFingerprint, configFingerprint);
+        }
+
+        ServerStatus? serverStatus = await AtomicJsonStore.TryReadAsync(
             _layout.ServerStatusPath,
             KiteJsonContext.Default.ServerStatus,
             ct).ConfigureAwait(false);
 
         bool isServerOnline = IsServerProcessRunning(serverStatus);
 
-        var poolsById = new Dictionary<string, (ApplicationPoolConfig Config, string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
-        if (Directory.Exists(_layout.PoolsConfigDirectory))
+        var pools = new List<PoolCompositeView>(poolConfigs.Count);
+        foreach (ApplicationPoolConfig poolCfg in poolConfigs)
         {
-            foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern).OrderBy(f => f))
-            {
-                if (!KiteHomeLayout.IsPoolConfigFile(file))
-                {
-                    continue;
-                }
-
-                var (poolCfg, _) = await AtomicJsonStore.ReadWithHashAsync(
-                    file,
-                    KiteJsonContext.Default.ApplicationPoolConfig,
-                    ct).ConfigureAwait(false);
-
-                if (poolCfg is not null)
-                {
-                    DateTime writeUtc = File.GetLastWriteTimeUtc(file);
-                    string canonicalPath = _layout.GetPoolConfigPath(poolCfg.Id);
-                    if (!poolsById.TryGetValue(poolCfg.Id, out var prevPool) ||
-                        KiteHomeLayout.ShouldPreferConfigFile(prevPool.FilePath, prevPool.LastWriteUtc, file, writeUtc, canonicalPath))
-                    {
-                        poolsById[poolCfg.Id] = (poolCfg, file, writeUtc);
-                    }
-                }
-            }
-        }
-
-        var pools = new List<PoolCompositeView>(poolsById.Count);
-        foreach (var entry in poolsById.Values.OrderBy(static e => e.Config.Id, StringComparer.OrdinalIgnoreCase))
-        {
-            var (poolStatus, _) = await AtomicJsonStore.ReadWithHashAsync(
-                _layout.GetPoolStatusPath(entry.Config.Id),
+            ApplicationPoolStatus? poolStatus = await AtomicJsonStore.TryReadAsync(
+                _layout.GetPoolStatusPath(poolCfg.Id),
                 KiteJsonContext.Default.ApplicationPoolStatus,
                 ct).ConfigureAwait(false);
-            pools.Add(new PoolCompositeView(entry.Config, poolStatus, isServerOnline));
+            pools.Add(new PoolCompositeView(poolCfg, poolStatus, isServerOnline));
         }
 
-        var sitesById = new Dictionary<string, (SiteConfig Config, string FilePath, DateTime LastWriteUtc)>(StringComparer.OrdinalIgnoreCase);
-        if (Directory.Exists(_layout.SitesConfigDirectory))
+        var sites = new List<SiteCompositeView>(siteConfigs.Count);
+        foreach (SiteConfig siteCfg in siteConfigs)
         {
-            foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern).OrderBy(f => f))
-            {
-                if (!KiteHomeLayout.IsSiteConfigFile(file))
-                {
-                    continue;
-                }
-
-                var (siteCfg, _) = await AtomicJsonStore.ReadWithHashAsync(
-                    file,
-                    KiteJsonContext.Default.SiteConfig,
-                    ct).ConfigureAwait(false);
-
-                if (siteCfg is not null)
-                {
-                    DateTime writeUtc = File.GetLastWriteTimeUtc(file);
-                    string canonicalPath = _layout.GetSiteConfigPath(siteCfg.Id);
-                    if (!sitesById.TryGetValue(siteCfg.Id, out var prevSite) ||
-                        KiteHomeLayout.ShouldPreferConfigFile(prevSite.FilePath, prevSite.LastWriteUtc, file, writeUtc, canonicalPath))
-                    {
-                        sitesById[siteCfg.Id] = (siteCfg, file, writeUtc);
-                    }
-                }
-            }
-        }
-
-        var sites = new List<SiteCompositeView>(sitesById.Count);
-        foreach (var entry in sitesById.Values.OrderBy(static e => e.Config.Id, StringComparer.OrdinalIgnoreCase))
-        {
-            var (siteStatus, _) = await AtomicJsonStore.ReadWithHashAsync(
-                _layout.GetSiteStatusPath(entry.Config.Id),
+            SiteStatus? siteStatus = await AtomicJsonStore.TryReadAsync(
+                _layout.GetSiteStatusPath(siteCfg.Id),
                 KiteJsonContext.Default.SiteStatus,
                 ct).ConfigureAwait(false);
-            sites.Add(new SiteCompositeView(entry.Config, siteStatus, isServerOnline));
+            sites.Add(new SiteCompositeView(siteCfg, siteStatus, isServerOnline));
         }
 
         var snapshot = new ManagementWorkspaceSnapshot(_layout.RootDirectory, serverCfg, serverStatus, pools, sites, isServerOnline);
@@ -257,13 +295,26 @@ public sealed class KiteManagementService
         return snapshot;
     }
 
-    private long ComputeFilesystemTimestampFingerprint()
+    private long ComputeConfigTimestampFingerprint()
     {
         long hash = 17;
         hash = (hash * 31) + File.GetLastWriteTimeUtc(_layout.ServerConfigPath).Ticks;
-        hash = (hash * 31) + File.GetLastWriteTimeUtc(_layout.ServerStatusPath).Ticks;
         hash = (hash * 31) + Directory.GetLastWriteTimeUtc(_layout.PoolsConfigDirectory).Ticks;
+        if (Directory.Exists(_layout.PoolsConfigDirectory))
+        {
+            foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern))
+            {
+                hash = (hash * 31) + File.GetLastWriteTimeUtc(file).Ticks;
+            }
+        }
         hash = (hash * 31) + Directory.GetLastWriteTimeUtc(_layout.SitesConfigDirectory).Ticks;
+        if (Directory.Exists(_layout.SitesConfigDirectory))
+        {
+            foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern))
+            {
+                hash = (hash * 31) + File.GetLastWriteTimeUtc(file).Ticks;
+            }
+        }
         return hash;
     }
 

@@ -817,7 +817,7 @@ public static class KiteCliRunner
             return plusIdx > 0 ? info[..plusIdx] : info;
         }
 
-        return asm.GetName().Version?.ToString(3) ?? "1.6.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.6.1";
     }
 
     private static int PrintVersion(IAnsiConsole outConsole, TextWriter rawOutput)

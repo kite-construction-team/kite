@@ -32,6 +32,8 @@ internal sealed class EdgeMeshCoordinator : IAsyncDisposable
     private List<string> _peerRoutesSummary = [];
     private List<string> _localHostedDomains = [];
     private IReadOnlyDictionary<int, int>? _activePortRemaps;
+    private string? _lastRegistrationFingerprint;
+    private long _lastRegistrationWriteTick;
     private bool _disposed;
 
     public EdgeMeshCoordinator(
@@ -398,7 +400,8 @@ internal sealed class EdgeMeshCoordinator : IAsyncDisposable
     public ValueTask UpdateRegistrationAsync(
         ConfigSnapshot snapshot,
         CancellationToken ct,
-        IReadOnlyDictionary<int, int>? portRemaps = null)
+        IReadOnlyDictionary<int, int>? portRemaps = null,
+        bool force = false)
     {
         if (portRemaps is not null)
         {
@@ -406,8 +409,26 @@ internal sealed class EdgeMeshCoordinator : IAsyncDisposable
             ComputeHostedMetadata(snapshot, _activePortRemaps);
         }
 
-        return _registry.UpdateAsync(BuildDescriptor(snapshot, _activePortRemaps), ct);
+        InstanceDescriptor desc = BuildDescriptor(snapshot, _activePortRemaps);
+        string fingerprint = BuildRegistrationFingerprint(desc);
+        long nowTick = Environment.TickCount64;
+        long prevTick = Volatile.Read(ref _lastRegistrationWriteTick);
+
+        if (!force &&
+            string.Equals(fingerprint, _lastRegistrationFingerprint, StringComparison.Ordinal) &&
+            prevTick != 0 &&
+            (nowTick - prevTick) < 10_000)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        _lastRegistrationFingerprint = fingerprint;
+        Volatile.Write(ref _lastRegistrationWriteTick, nowTick);
+        return _registry.UpdateAsync(desc, ct);
     }
+
+    private static string BuildRegistrationFingerprint(InstanceDescriptor d) =>
+        $"{d.Role}|{d.ServerName}|{d.DirectHttpUrl}|{d.DirectHttpsUrl}|{d.MeshHttpIngressPort}|{string.Join(',', d.FrontDoorPorts)}|{string.Join(',', d.HostedDomains)}|{string.Join(',', d.PeerRoutesSummary)}";
 
     private async ValueTask EnsureRegisteredAndWatchAsync(ConfigSnapshot snapshot, CancellationToken ct)
     {
@@ -420,18 +441,36 @@ internal sealed class EdgeMeshCoordinator : IAsyncDisposable
         {
             await _registry.UpdateAsync(desc, ct).ConfigureAwait(false);
         }
+        _lastRegistrationFingerprint = BuildRegistrationFingerprint(desc);
+        Volatile.Write(ref _lastRegistrationWriteTick, Environment.TickCount64);
 
         if (_registryWatcher is null && Directory.Exists(_registry.RootDirectory))
         {
+            string selfFileName = $"{InstanceId}.json";
             var fsw = new FileSystemWatcher(_registry.RootDirectory)
             {
                 IncludeSubdirectories = true,
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.CreationTime,
                 EnableRaisingEvents = true
             };
-            fsw.Created += (_, _) => Interlocked.Exchange(ref _registryDirty, 1);
-            fsw.Changed += (_, _) => Interlocked.Exchange(ref _registryDirty, 1);
-            fsw.Deleted += (_, _) => Interlocked.Exchange(ref _registryDirty, 1);
+            FileSystemEventHandler onChange = (_, e) =>
+            {
+                string? name = e.Name;
+                if (!string.IsNullOrEmpty(name))
+                {
+                    string fileName = Path.GetFileName(name);
+                    if (fileName.Contains(".tmp.", StringComparison.OrdinalIgnoreCase) ||
+                        fileName.EndsWith(".lock", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(fileName, selfFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                }
+                Interlocked.Exchange(ref _registryDirty, 1);
+            };
+            fsw.Created += onChange;
+            fsw.Changed += onChange;
+            fsw.Deleted += onChange;
             _registryWatcher = fsw;
         }
     }

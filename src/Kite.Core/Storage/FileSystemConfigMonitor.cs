@@ -364,10 +364,12 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
     private readonly KiteHomeLayout _layout;
     private readonly TimeProvider _timeProvider;
     private readonly ConcurrentDictionary<string, string> _fileHashes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (long LastWriteUtcTicks, long Length)> _fileStats = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _reloadLock = new(1, 1);
     private FileSystemWatcher? _watcher;
     private ITimer? _pollTimer;
     private ConfigSnapshot _currentSnapshot;
+    private int _watcherDirty;
     private bool _disposed;
 
     public FileSystemConfigMonitor(KiteHomeLayout layout, TimeProvider? timeProvider = null)
@@ -431,14 +433,22 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
         await _reloadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            bool watcherFlag = Interlocked.Exchange(ref _watcherDirty, 0) != 0;
+            if (!forceNotify && !watcherFlag && _fileStats.Count > 0 && AreAllConfigFileStatsUnchanged())
+            {
+                return false;
+            }
+
             bool anyChanged = forceNotify;
             var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var nextStats = new Dictionary<string, (long LastWriteUtcTicks, long Length)>(StringComparer.OrdinalIgnoreCase);
 
             // 1. Server config
             ServerConfig serverConfig = _currentSnapshot.Server;
             if (File.Exists(_layout.ServerConfigPath))
             {
                 seenFiles.Add(_layout.ServerConfigPath);
+                RecordFileStat(nextStats, _layout.ServerConfigPath);
                 var (loadedServer, hash) = await AtomicJsonStore.ReadWithHashAsync(
                     _layout.ServerConfigPath,
                     KiteJsonContext.Default.ServerConfig,
@@ -469,6 +479,7 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                     }
 
                     seenFiles.Add(file);
+                    RecordFileStat(nextStats, file);
                     var (pool, hash) = await AtomicJsonStore.ReadWithHashAsync(
                         file,
                         KiteJsonContext.Default.ApplicationPoolConfig,
@@ -508,6 +519,7 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                     }
 
                     seenFiles.Add(file);
+                    RecordFileStat(nextStats, file);
                     var (site, hash) = await AtomicJsonStore.ReadWithHashAsync(
                         file,
                         KiteJsonContext.Default.SiteConfig,
@@ -532,6 +544,12 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
                         }
                     }
                 }
+            }
+
+            _fileStats.Clear();
+            foreach (KeyValuePair<string, (long LastWriteUtcTicks, long Length)> kv in nextStats)
+            {
+                _fileStats[kv.Key] = kv.Value;
             }
 
             // Detect deleted files
@@ -567,6 +585,86 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
         }
     }
 
+    private static void RecordFileStat(Dictionary<string, (long LastWriteUtcTicks, long Length)> stats, string path)
+    {
+        try
+        {
+            var fi = new FileInfo(path);
+            if (fi.Exists)
+            {
+                stats[path] = (fi.LastWriteTimeUtc.Ticks, fi.Length);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private bool AreAllConfigFileStatsUnchanged()
+    {
+        int matched = 0;
+
+        if (File.Exists(_layout.ServerConfigPath))
+        {
+            if (!MatchesCachedStat(_layout.ServerConfigPath))
+            {
+                return false;
+            }
+            matched++;
+        }
+
+        if (Directory.Exists(_layout.PoolsConfigDirectory))
+        {
+            foreach (string file in Directory.EnumerateFiles(_layout.PoolsConfigDirectory, KiteHomeLayout.PoolConfigSearchPattern))
+            {
+                if (!KiteHomeLayout.IsPoolConfigFile(file))
+                {
+                    continue;
+                }
+                if (!MatchesCachedStat(file))
+                {
+                    return false;
+                }
+                matched++;
+            }
+        }
+
+        if (Directory.Exists(_layout.SitesConfigDirectory))
+        {
+            foreach (string file in Directory.EnumerateFiles(_layout.SitesConfigDirectory, KiteHomeLayout.SiteConfigSearchPattern))
+            {
+                if (!KiteHomeLayout.IsSiteConfigFile(file))
+                {
+                    continue;
+                }
+                if (!MatchesCachedStat(file))
+                {
+                    return false;
+                }
+                matched++;
+            }
+        }
+
+        return matched == _fileStats.Count;
+    }
+
+    private bool MatchesCachedStat(string path)
+    {
+        if (!_fileStats.TryGetValue(path, out var prev))
+        {
+            return false;
+        }
+        try
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists && fi.LastWriteTimeUtc.Ticks == prev.LastWriteUtcTicks && fi.Length == prev.Length;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     private void OnFileSystemEvent(object sender, FileSystemEventArgs e)
     {
         if (e.Name is not null && e.Name.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
@@ -574,6 +672,7 @@ public sealed class FileSystemConfigMonitor : IAsyncDisposable
             return;
         }
 
+        Interlocked.Exchange(ref _watcherDirty, 1);
         _ = ReloadIfChangedAsync(forceNotify: false, CancellationToken.None);
     }
 

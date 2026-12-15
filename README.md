@@ -30,20 +30,20 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 Release archives are self-contained and bundle both **`kite`** (the CLI) and **`kite-server`** (`Kite.Server`). You do not need a `.NET 10` runtime installed on the target machine.
 
 ### Windows
-- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.6.0)):
+- **Winget** ([manifest](./packaging/winget/manifests/k/KiteConstructionTeam/Kite/1.6.1)):
   ```powershell
   winget install KiteConstructionTeam.Kite
   ```
 - **Portable `.zip` archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
-  Download `kite-v1.6.0-win-x64.zip` (or `kite-v1.6.0-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
+  Download `kite-v1.6.1-win-x64.zip` (or `kite-v1.6.1-win-arm64.zip`), extract it to a directory on your `PATH`, and run `kite --version`.
 
 ### macOS
 - **Release archive** ([GitHub Releases](https://github.com/kite-construction-team/kite/releases)):
   ```bash
   # Apple Silicon (swap osx-arm64 for osx-x64 on Intel Macs)
-  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.6.0/kite-v1.6.0-osx-arm64.tar.gz
+  curl -fsSLO https://github.com/kite-construction-team/kite/releases/download/v1.6.1/kite-v1.6.1-osx-arm64.tar.gz
   mkdir -p ~/.local/share/kite/app ~/.local/bin
-  tar -xzf kite-v1.6.0-osx-arm64.tar.gz -C ~/.local/share/kite/app
+  tar -xzf kite-v1.6.1-osx-arm64.tar.gz -C ~/.local/share/kite/app
   ln -sf ~/.local/share/kite/app/kite ~/.local/bin/kite
   ln -sf ~/.local/share/kite/app/Kite.Server ~/.local/bin/kite-server
   ```
@@ -1025,6 +1025,8 @@ kite grid disable --home ./node-eu-1
 - **Fleet & Operations**:
   - **Signed Fleet Config Sync (`fleetSync` + `kite fleet push`)**: Pushes `ECDSA-P384 + ML-DSA-87` signed (and optionally `ECDH-P384 + ML-KEM-1024` sealed) config bundles to followers with automatic rollback if post-apply validation fails.
   - **Operational Alerting Webhooks (`alerting`)**: Evaluates `5xx_spike`, `cert_expiry`, `pool_rapid_fail`, and `upstream_circuit_open` rules with cooldown deduplication and fires `HMAC-SHA384` signed JSON webhooks.
+
+- **Full Desktop & Headless Studio UI (`v1.6.1`)**: Every feature above is editable straight from Studio — open **`/?scope=edge`** (*Edge Intelligence*, including a 1-click HMAC-SHA384 URL signer) and **`/?scope=fleet`** (*Realtime, Cron & Fleet*).
 
 ---
 

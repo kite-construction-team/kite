@@ -18,7 +18,8 @@ public static class AtomicJsonStore
         string filePath,
         T value,
         JsonTypeInfo<T> typeInfo,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool computeHash = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         string? directory = Path.GetDirectoryName(filePath);
@@ -28,13 +29,16 @@ public static class AtomicJsonStore
         }
 
         string tempPath = $"{filePath}.tmp.{Guid.NewGuid():N}";
-        string contentHash;
+        string contentHash = string.Empty;
 
         try
         {
             await using var bufferStream = new SegmentedBufferStream();
             await JsonSerializer.SerializeAsync(bufferStream, value, typeInfo, cancellationToken).ConfigureAwait(false);
-            contentHash = ComputeSha256Hex(bufferStream);
+            if (computeHash)
+            {
+                contentHash = ComputeSha256Hex(bufferStream);
+            }
 
             await using (var fileStream = new FileStream(
                 tempPath,
@@ -92,7 +96,7 @@ public static class AtomicJsonStore
         JsonTypeInfo<T> typeInfo,
         CancellationToken cancellationToken = default)
     {
-        (T? value, _) = await ReadWithHashAsync(filePath, typeInfo, cancellationToken).ConfigureAwait(false);
+        (T? value, _) = await ReadWithHashAsync(filePath, typeInfo, cancellationToken, computeHash: false).ConfigureAwait(false);
         return value;
     }
 
@@ -115,7 +119,8 @@ public static class AtomicJsonStore
     public static async ValueTask<(T? Value, string? ContentHash)> ReadWithHashAsync<T>(
         string filePath,
         JsonTypeInfo<T> typeInfo,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool computeHash = true)
     {
         if (!File.Exists(filePath))
         {
@@ -141,7 +146,7 @@ public static class AtomicJsonStore
                     return (default, null);
                 }
 
-                string hash = ComputeSha256Hex(memoryStream);
+                string? hash = computeHash ? ComputeSha256Hex(memoryStream) : null;
                 memoryStream.Position = 0;
                 T? result = await JsonSerializer.DeserializeAsync(memoryStream, typeInfo, cancellationToken).ConfigureAwait(false);
                 return (result, hash);

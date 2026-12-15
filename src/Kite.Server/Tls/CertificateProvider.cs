@@ -138,11 +138,35 @@ public sealed class CertificateProvider : IDisposable
             store.Open(OpenFlags.ReadOnly);
             DateTime now = DateTime.UtcNow;
 
-            X509Certificate2? best = store.Certificates
-                .Find(X509FindType.FindBySubjectName, "localhost", validOnly: false)
-                .Where(c => c.HasPrivateKey && c.NotBefore.ToUniversalTime() <= now && c.NotAfter.ToUniversalTime() > now)
-                .OrderByDescending(c => c.NotAfter)
-                .FirstOrDefault();
+            X509Certificate2Collection all = store.Certificates;
+            X509Certificate2Collection found = all.Find(X509FindType.FindBySubjectName, "localhost", validOnly: false);
+            X509Certificate2? best = null;
+            try
+            {
+                foreach (X509Certificate2 c in found)
+                {
+                    if (c.HasPrivateKey && c.NotBefore.ToUniversalTime() <= now && c.NotAfter.ToUniversalTime() > now)
+                    {
+                        if (best is null || c.NotAfter > best.NotAfter)
+                        {
+                            best?.Dispose();
+                            best = c;
+                            continue;
+                        }
+                    }
+                    c.Dispose();
+                }
+            }
+            finally
+            {
+                foreach (X509Certificate2 c in all)
+                {
+                    if (!ReferenceEquals(c, best))
+                    {
+                        c.Dispose();
+                    }
+                }
+            }
 
             if (best is not null)
             {

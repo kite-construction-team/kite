@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Kite.Core.Memory;
@@ -203,6 +204,7 @@ public sealed partial class KiteInMemoryHost
             : "Kite Grid contributor disabled and saved to config/server.json.");
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void RenderKiteGridView(
         StringBuilder sb,
         ManagementWorkspaceSnapshot workspace,
@@ -318,6 +320,7 @@ public sealed partial class KiteInMemoryHost
             """);
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void RenderTracesWaterfallView(
         StringBuilder sb,
         ManagementWorkspaceSnapshot workspace,

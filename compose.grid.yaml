@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.grid-coordinator
-    image: kite-grid-coordinator:1.6.0
+    image: kite-grid-coordinator:1.6.1
     restart: unless-stopped
     ports:
       - "8480:8480"

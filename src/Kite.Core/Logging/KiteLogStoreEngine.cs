@@ -217,13 +217,15 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
     private readonly Lock _stateLock = new();
     private readonly List<SegmentDescriptor> _segments = [];
     private readonly List<EncodedSegmentRecord> _hotBuffer = new(256);
+    private readonly List<EncodedSegmentRecord> _drainBuffer = [];
+    private readonly List<EncodedSegmentRecord> _batchSliceBuffer = [];
     private readonly Dictionary<long, TailSubscriber> _subscribers = new();
     private readonly SemaphoreSlim _flushLock = new(1, 1);
 
     private LogStoreConfig _config;
     private Channel<EncodedSegmentRecord> _ingestChannel;
     private Task? _writerTask;
-    private CancellationTokenSource _shutdownCts = new();
+    private CancellationTokenSource? _shutdownCts;
     private SegmentDescriptor? _activeSegment;
     private FileStream? _activeKlogStream;
     private long _activeFileOffset;
@@ -231,6 +233,7 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
     private long _nextSegmentId = 1;
     private long _nextSubscriberId;
     private long _droppedRecords;
+    private long _writerLoopIterations;
     private bool _started;
     private bool _disposed;
 
@@ -250,6 +253,7 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
     public string? EndpointUnixSocket { get; set; }
     internal long? SegmentMaxBytesOverride { get; set; }
     internal long? MaxDiskBytesOverride { get; set; }
+    internal long WriterLoopIterations => Interlocked.Read(ref _writerLoopIterations);
 
     private static Channel<EncodedSegmentRecord> CreateIngestChannel(int capacity) =>
         Channel.CreateBounded<EncodedSegmentRecord>(new BoundedChannelOptions(Math.Clamp(capacity, 256, 2_000_000))
@@ -631,17 +635,11 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
 
     private async Task WriterLoopAsync(CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
         try
         {
-            while (!ct.IsCancellationRequested)
+            while (await _ingestChannel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
             {
-                bool hasMore = _ingestChannel.Reader.Count > 0;
-                if (!hasMore)
-                {
-                    await timer.WaitForNextTickAsync(ct).ConfigureAwait(false);
-                }
-
+                Interlocked.Increment(ref _writerLoopIterations);
                 await _flushLock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
@@ -651,6 +649,14 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
                 {
                     _flushLock.Release();
                 }
+
+                // Coalesce bursty writes briefly only when new records are still actively arriving
+                if (_ingestChannel.Reader.Count == 0)
+                {
+                    continue;
+                }
+
+                await Task.Delay(25, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -663,20 +669,33 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
 
     private void DrainChannelAndWriteBlocks()
     {
-        var pending = new List<EncodedSegmentRecord>(512);
+        if (!_ingestChannel.Reader.TryRead(out EncodedSegmentRecord first))
+        {
+            return;
+        }
+
+        _drainBuffer.Clear();
+        _drainBuffer.Add(first);
+
         while (_ingestChannel.Reader.TryRead(out EncodedSegmentRecord rec))
         {
-            pending.Add(rec);
-            if (pending.Count >= 4096)
+            _drainBuffer.Add(rec);
+            if (_drainBuffer.Count >= 4096)
             {
-                WriteBlocks(pending);
-                pending.Clear();
+                WriteBlocks(_drainBuffer);
+                _drainBuffer.Clear();
             }
         }
 
-        if (pending.Count > 0)
+        if (_drainBuffer.Count > 0)
         {
-            WriteBlocks(pending);
+            WriteBlocks(_drainBuffer);
+            _drainBuffer.Clear();
+        }
+
+        if (_drainBuffer.Capacity > 1024)
+        {
+            _drainBuffer.TrimExcess();
         }
     }
 
@@ -687,7 +706,8 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
         if (segmentMaxBytes < blockMaxBytes) segmentMaxBytes = blockMaxBytes;
 
         int cursor = 0;
-        var batchSlice = new List<EncodedSegmentRecord>(256);
+        List<EncodedSegmentRecord> batchSlice = _batchSliceBuffer;
+        batchSlice.Clear();
 
         while (cursor < records.Count)
         {
@@ -750,6 +770,12 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
                 SealActiveSegmentInternal();
                 EnforceRetentionInternal();
             }
+        }
+
+        batchSlice.Clear();
+        if (batchSlice.Capacity > 512)
+        {
+            batchSlice.TrimExcess();
         }
     }
 
@@ -1218,7 +1244,10 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
 
         try
         {
-            await _shutdownCts.CancelAsync().ConfigureAwait(false);
+            if (_shutdownCts is not null)
+            {
+                await _shutdownCts.CancelAsync().ConfigureAwait(false);
+            }
         }
         catch
         {
@@ -1251,7 +1280,8 @@ public sealed class KiteLogStoreEngine : IKiteLogSink, IAsyncDisposable
             _subscribers.Clear();
         }
 
-        _shutdownCts.Dispose();
+        _shutdownCts?.Dispose();
+        _shutdownCts = null;
         _flushLock.Dispose();
     }
 

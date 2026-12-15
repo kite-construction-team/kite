@@ -295,6 +295,7 @@ public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
     {
         private const int MaxLogLines = 120;
         private readonly Process _process;
+        private readonly Lock _processRefreshLock = new();
         private readonly string? _unixSocketPath;
         private readonly ConcurrentQueue<string> _outputRing = new();
         private readonly IKiteLogSink? _logSink;
@@ -386,7 +387,15 @@ public sealed class RealWorkerProcessLauncher : IWorkerProcessLauncher
         {
             try
             {
-                return _process.HasExited ? 0 : _process.WorkingSet64;
+                lock (_processRefreshLock)
+                {
+                    if (_process.HasExited)
+                    {
+                        return 0;
+                    }
+                    _process.Refresh();
+                    return _process.HasExited ? 0 : _process.WorkingSet64;
+                }
             }
             catch
             {

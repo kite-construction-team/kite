@@ -282,7 +282,7 @@ public static class KiteSelfUpdater
             int plus = info.IndexOf('+');
             return plus > 0 ? info[..plus] : info;
         }
-        return asm.GetName().Version?.ToString(3) ?? "1.5.0";
+        return asm.GetName().Version?.ToString(3) ?? "1.6.1";
     }
 
     private static string ResolveTargetRid()
