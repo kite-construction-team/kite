@@ -18,6 +18,7 @@ It borrows the parts of IIS, Caddy, and Envoy that are actually pleasant to oper
 - [TLS, Certificates & HTTP/3](#tls-certificates--http3)
 - [Automatic HTTPS (ACME v2 & On-Demand TLS)](#automatic-https-acme-v2--on-demand-tls)
 - [Production Operations (Redis, WAF, Observability, Log Store & Mesh)](#production-operations)
+- [Kite Grid (Opt-In Sandboxed Wasm HTTP Compute)](#kite-grid-opt-in-sandboxed-wasm-http-compute)
 - [CLI Reference & Troubleshooting](#cli-reference--troubleshooting)
 - [Performance & TechEmpower Benchmarks](#performance--techempower-benchmarks)
 - [Development & Test Suite](#development--test-suite)
@@ -806,6 +807,194 @@ If you work across several repositories locally, you don't have to juggle port n
 }
 ```
 
+### Kite Grid (Opt-In Sandboxed Wasm HTTP Compute)
+Kite includes an **opt-in** distributed edge-compute mesh (`Kite.Grid`, backed by `Wasmtime`) so willing Kite servers can pool spare CPU to run stateless WebAssembly HTTP workers behind any NAT or firewall without port forwarding:
+- **Strictly opt-in (`grid.enabled: false` by default)**: Zero outbound connections or Wasm runtimes start until you run `kite grid enable` or opt in via `kite wizard`.
+- **Hard Wasmtime sandbox**: Every request runs with instruction fuel metering, wall-clock epoch interruption, linear memory ceilings (default 16 MB), and **zero** host filesystem, environment, or network capabilities.
+- **Zero separate website needed**: Running `kite grid coordinator` serves both HTTP ingress (`/{slug}/...`), the outbound WebSocket node control plane (`/__kite/grid/ws`), JSON telemetry APIs (`/__kite/grid/status`, `/__kite/grid/nodes`, `/__kite/grid/modules`), and a built-in live HTML status dashboard on `/`.
+- **Post-quantum hybrid cryptography (CNSA 2.0 / NIST Level 5)**:
+  - **Plugin signing**: Dual **ECDSA P-384 (SHA-384) + ML-DSA-87 (FIPS 204)** signatures (`--trust-key` / `--sign-key`); legacy P-256 keys and single-algorithm downgrades are strictly rejected.
+  - **Control-plane & job encryption**: Mandatory ephemeral **ECDH P-384 + ML-KEM-1024 (FIPS 203) + HKDF-SHA384 + AES-256-GCM** session handshake on every Coordinator ↔ Node WebSocket connection with directional keys and replay-protected nonces.
+- **Local-traffic priority**: Contributor nodes automatically pause accepting Grid jobs whenever local site RPS exceeds `grid.pauseAboveLocalRps`.
+
+#### End-to-End Example: Build, Sign, and Run a Distributed Wasm HTTP Worker
+
+Kite ships zero-dependency worker SDKs in [`sdk/rust/kite-grid-worker`](./sdk/rust/kite-grid-worker) and [`sdk/go/kitegrid`](./sdk/go/kitegrid) that parse the incoming request JSON (method, path, query params, headers, Base64/JSON body) and serialize the outgoing HTTP response automatically—no manual JSON escaping needed. *(Under the hood, Kite supports any WASI `_start` binary reading/writing JSON over stdin/stdout, as well as a direct linear-memory ABI exporting `memory`, `kite_alloc`, and `kite_handle`.)*
+
+**1. Write and compile a Wasm HTTP worker**
+
+*Rust (`sdk/rust/kite-grid-worker` — zero external crates):*
+```rust
+use kite_grid_worker::{json, Request, Response};
+
+fn main() {
+    kite_grid_worker::run(|req: Request| {
+        let name = req.query_param("name").unwrap_or_else(|| "world".to_string());
+        Response::json(200, json::object([
+            ("greeting", json::str(format!("Hello, {name}!"))),
+            ("method", json::str(req.method())),
+            ("path", json::str(req.path())),
+        ]))
+        .header("X-Worker", "rust-sdk")
+    });
+}
+```
+
+```bash
+rustup target add wasm32-wasip1
+cargo build --manifest-path sdk/rust/kite-grid-worker/Cargo.toml --example hello --target wasm32-wasip1 --release
+# Output: sdk/rust/kite-grid-worker/target/wasm32-wasip1/release/examples/hello.wasm
+```
+
+*Or in Go (`sdk/go/kitegrid` — stdlib only):*
+```go
+package main
+
+import "github.com/kite-construction-team/kite/sdk/go/kitegrid"
+
+func main() {
+    kitegrid.Run(func(req *kitegrid.Request) kitegrid.Response {
+        name := req.QueryParam("name")
+        if name == "" {
+            name = "world"
+        }
+        return kitegrid.JSON(200, map[string]any{
+            "greeting": "Hello, " + name + "!",
+            "method":   req.Method,
+            "path":     req.Path,
+        }).WithHeader("X-Worker", "go-wasi-sdk")
+    })
+}
+```
+```bash
+GOOS=wasip1 GOARCH=wasm go build -o hello.wasm ./sdk/go/kitegrid/examples/hello
+```
+
+**2. Test the worker locally inside the exact Wasmtime sandbox**
+
+Before deploying anywhere, run the `.wasm` locally with the same fuel, memory, and timeout caps contributor nodes enforce:
+
+```bash
+kite grid test ./hello.wasm GET "/world?name=kite" \
+  --max-fuel 10000000 --max-mem-mb 16 --timeout-ms 250
+```
+
+**3. Generate a post-quantum hybrid signing keypair (`ECDSA-P384 + ML-DSA-87`)**
+
+```bash
+kite grid keygen --out ./grid-keys
+# Creates:
+#   ./grid-keys/kite-grid-signing.key.pem   (dual ECDSA P-384 + ML-DSA-87 private key — keep secret)
+#   ./grid-keys/kite-grid-signing.pub       (canonical Base64 public key for --trust-key)
+```
+
+*(You can also run `kite grid keygen --kem --out ./grid-keys` if you need an `ECDH-P384 + ML-KEM-1024` recipient keypair for sealing confidential plugin payloads.)*
+
+**4. Start a self-hosted Grid Coordinator (Terminal 1)**
+
+```bash
+kite grid coordinator --host 0.0.0.0 --port 8480 --token "my-grid-secret"
+```
+
+Open `http://127.0.0.1:8480/` in a browser at any time to see the Coordinator's built-in live HTML status dashboard (connected nodes, crypto suites, deployed workers, and dispatched job counters).
+
+**5. Opt in one or more Kite servers as contributor nodes (Terminal 2)**
+
+Run this on any machine running Kite — even behind home/corporate NAT, because the node dials out over WebSocket and negotiates an ephemeral `ECDH-P384 + ML-KEM-1024 + AES-256-GCM` session:
+
+```bash
+kite grid enable \
+  --home ./node-eu-1 \
+  --coordinator http://127.0.0.1:8480 \
+  --region eu-central \
+  --node-id contributor-eu-1 \
+  --max-jobs 4 \
+  --max-mem-mb 16 \
+  --token "my-grid-secret" \
+  --trust-key ./grid-keys/kite-grid-signing.pub
+
+kite run --home ./node-eu-1
+```
+
+That writes a `"grid"` block into `./node-eu-1/config/server.json` (which you can also edit directly or configure via `kite wizard`):
+
+```json
+"grid": {
+  "enabled": true,
+  "coordinatorUrl": "ws://127.0.0.1:8480/__kite/grid/ws",
+  "joinToken": "my-grid-secret",
+  "region": "eu-central",
+  "nodeId": "contributor-eu-1",
+  "maxConcurrentJobs": 4,
+  "maxMemoryMbPerJob": 16,
+  "maxFuelPerJob": 10000000,
+  "maxExecutionMs": 250,
+  "pauseAboveLocalRps": 500.0,
+  "requireSignedModules": true,
+  "trustedSigningPublicKeys": ["<contents of kite-grid-signing.pub>"]
+}
+```
+
+> [!NOTE]
+> **Fuel vs. wall-clock timeouts**: `maxFuelPerJob` (`10000000`) is a **WebAssembly instruction budget** (10 million Wasm ops, roughly a few milliseconds of CPU time — not a time duration) used to trap infinite loops deterministically. Wall-clock limits are enforced separately: contributor nodes cap per-job execution via `maxExecutionMs` (default `250 ms`, configurable from `20 ms` up to `30,000 ms`), and the Coordinator enforces an overall HTTP dispatch timeout (`JobTimeoutMs`, default `5,000 ms`, clamped up to `60,000 ms`).
+
+**6. Sign, deploy, and invoke the worker across the Grid (Terminal 3)**
+
+```bash
+# Confirm your contributor node connected and negotiated P-384 + ML-KEM-1024
+kite grid nodes --coordinator http://127.0.0.1:8480 --token "my-grid-secret"
+
+# Sign the .wasm with ECDSA-P384 + ML-DSA-87 and publish it at /hello
+kite grid deploy ./hello.wasm \
+  --name hello \
+  --coordinator http://127.0.0.1:8480 \
+  --token "my-grid-secret" \
+  --sign-key ./grid-keys/kite-grid-signing.key.pem
+
+# Call the deployed edge worker (optionally hint a preferred region)
+curl -i -H "X-Kite-Grid-Region: eu-central" "http://127.0.0.1:8480/hello/world?name=kite"
+```
+
+Or deploy and invoke requests directly from `.NET` with `KiteGridClient` and the fluent `GridRequest` builder (`Kite.Grid`):
+
+```csharp
+using Kite.Grid;
+
+using var client = new KiteGridClient("http://127.0.0.1:8480", joinToken: "my-grid-secret");
+
+// Optional: sign with ECDSA-P384 + ML-DSA-87 and deploy programmatically
+await client.DeployModuleAsync("hello", await File.ReadAllBytesAsync("./hello.wasm"),
+    await File.ReadAllTextAsync("./grid-keys/kite-grid-signing.key.pem"));
+
+// Build & dispatch a request with query params, headers, or JSON body
+GridInvokeResult res = await client.InvokeAsync(
+    "hello",
+    GridRequest.Post("/world").Query("name", "kite").JsonBody("""{"msg":"hi"}"""),
+    preferredRegion: "eu-central");
+
+Console.WriteLine($"{res.StatusCode} via {res.NodeId} ({res.CryptoSuite}, {res.FuelConsumed} fuel): {res.BodyText}");
+```
+
+The Coordinator routes the request over the `ECDH-P384 + ML-KEM-1024 + AES-256-GCM` WebSocket tunnel to `contributor-eu-1`, which verifies the `ECDSA-P384 + ML-DSA-87` signature, executes the Wasm binary inside Wasmtime, and streams back the response with execution telemetry headers:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+X-Worker: rust-sdk
+X-Kite-Grid-Node: contributor-eu-1
+X-Kite-Grid-Region: eu-central
+X-Kite-Grid-Crypto: ECDH-P384+ML-KEM-1024+AES-256-GCM
+X-Kite-Grid-Duration-Ms: 1.42
+X-Kite-Grid-Fuel: 18420
+```
+
+**7. Inspect local telemetry or opt back out anytime**
+
+```bash
+kite grid status --home ./node-eu-1
+kite grid disable --home ./node-eu-1
+```
+
 ---
 
 ## CLI Reference & Troubleshooting
@@ -835,6 +1024,7 @@ If you work across several repositories locally, you don't have to juggle port n
 | `kite rollback <snapshotId> [--home <path>]` | Atomically restore a previous config snapshot |
 | `kite deploy --site <id> [--path <dir>] [--swap] [--home <path>]` | Stage and swap Blue/Green deployment directories |
 | `kite import --format <nginx\|caddy\|iis> --file <path> [--apply] [--home <path>]` | Convert Nginx, Caddy, or IIS configs into `KITE_HOME` |
+| `kite grid <enable\|disable\|status\|coordinator\|deploy\|nodes\|test\|keygen>` | Opt-in distributed sandboxed Wasm HTTP compute coordinator, contributor controls, signing, and local sandbox runner |
 
 ### Quick Triage Checklist
 1. **Edited a JSON file and nothing happened?** Run `kite paths` (or check the `KITE_HOME:` path in Studio's footer) to make sure you edited the directory the server is actually watching.

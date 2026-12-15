@@ -124,6 +124,7 @@ public sealed class ServerConfig
     public List<L4StreamProxyConfig> TcpStreams { get; set; } = [];
     public DistributedStateConfig DistributedState { get; set; } = new();
     public MeshConfig Mesh { get; set; } = new();
+    public GridConfig Grid { get; set; } = new();
     public List<EdgePluginConfig> EdgePlugins { get; set; } = [];
     public SiteFeaturesConfig Features { get; set; } = new() { InheritServerDefaults = false };
 }
@@ -143,6 +144,28 @@ public sealed class MeshConfig
     public List<int> FrontDoorPorts { get; set; } = [80, 443, 8080, 8443];
     public string AutoDomainSuffix { get; set; } = ".localhost";
     public string? RegistryDirectoryOverride { get; set; }
+}
+
+/// <summary>
+/// Opt-in configuration for contributing spare sandboxed WebAssembly HTTP edge worker capacity
+/// to a Kite Grid Coordinator over outbound WebSockets. Disabled by default.
+/// </summary>
+public sealed class GridConfig
+{
+    public bool Enabled { get; set; } = false;
+    public string? CoordinatorUrl { get; set; }
+    public string? JoinToken { get; set; }
+    public string Region { get; set; } = "default";
+    public string? NodeId { get; set; }
+    public int MaxConcurrentJobs { get; set; } = 4;
+    public int MaxMemoryMbPerJob { get; set; } = 16;
+    public ulong MaxFuelPerJob { get; set; } = 10_000_000;
+    public int MaxExecutionMs { get; set; } = 250;
+    public int MaxResponseBytes { get; set; } = 1_048_576;
+    public int MaxModuleCacheMb { get; set; } = 128;
+    public double PauseAboveLocalRps { get; set; } = 500.0;
+    public bool RequireSignedModules { get; set; } = true;
+    public List<string> TrustedSigningPublicKeys { get; set; } = [];
 }
 
 public sealed class HttpTransportConfig

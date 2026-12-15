@@ -63,6 +63,9 @@ public sealed class KiteHomeLayout
     public string ServerStatusPath => Path.Combine(StateDirectory, "server.status.json");
     public string ServerStopSignalPath => Path.Combine(StateDirectory, "server.stop");
     public string LogStoreStatusPath => Path.Combine(StateDirectory, "logstore.json");
+    public string GridStatusPath => Path.Combine(StateDirectory, "grid.status.json");
+    public string GridDirectory => Path.Combine(RootDirectory, "grid");
+    public string GridModulesDirectory => Path.Combine(GridDirectory, "modules");
     public string ServerLockPath => Path.Combine(StateDirectory, "server.lock");
 
     public const string PoolConfigExtension = ".pool.json";

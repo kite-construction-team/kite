@@ -1,0 +1,8 @@
+[package]
+name = "kite-grid-worker"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust SDK for writing Kite Grid WebAssembly HTTP workers (request JSON parser + response builder)."
+
+[dependencies]

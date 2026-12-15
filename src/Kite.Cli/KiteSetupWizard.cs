@@ -36,13 +36,14 @@ public static class KiteSetupWizard
         const string modeWorkspace = "New Workspace & Site Setup (recommended)";
         const string modeAddSite = "Add a Site (*.site.json) to Existing Workspace";
         const string modeAdminUi = "Configure Headless Web Studio (Admin UI)";
+        const string modeGrid = "Opt Into Kite Grid (Sandboxed Wasm HTTP Compute)";
         const string modeService = "Install or Preview OS Service (Windows / systemd / launchd)";
 
         string mode = console.Prompt(
             new SelectionPrompt<string>()
                 .Title("[bold cyan1]What would you like to configure?[/]")
                 .HighlightStyle(new Style(Color.DeepSkyBlue1, decoration: Decoration.Bold))
-                .AddChoices(modeWorkspace, modeAddSite, modeAdminUi, modeService));
+                .AddChoices(modeWorkspace, modeAddSite, modeAdminUi, modeGrid, modeService));
 
         string targetHome = console.Prompt(
             new TextPrompt<string>("[cyan1]KITE_HOME workspace directory[/]:")
@@ -59,6 +60,7 @@ public static class KiteSetupWizard
             modeWorkspace => await RunSiteAndWorkspaceWizardAsync(console, layout, seedWorkspace: true, ct).ConfigureAwait(false),
             modeAddSite => await RunSiteAndWorkspaceWizardAsync(console, layout, seedWorkspace: false, ct).ConfigureAwait(false),
             modeAdminUi => await RunAdminUiWizardAsync(console, layout, ct).ConfigureAwait(false),
+            modeGrid => await RunGridOptInWizardAsync(console, layout, ct).ConfigureAwait(false),
             modeService => await RunServiceWizardAsync(console, layout, rawOutput, rawError, ct).ConfigureAwait(false),
             _ => 0
         };
@@ -420,6 +422,68 @@ public static class KiteSetupWizard
             SessionCookieMaxAgeSeconds = current.SessionCookieMaxAgeSeconds > 0 ? current.SessionCookieMaxAgeSeconds : 28_800,
             SessionCookieName = string.IsNullOrWhiteSpace(current.SessionCookieName) ? "kite_admin_session" : current.SessionCookieName
         };
+    }
+
+    private static async Task<int> RunGridOptInWizardAsync(
+        IAnsiConsole console,
+        KiteHomeLayout layout,
+        CancellationToken ct)
+    {
+        KiteConsole.WritePanel(
+            console,
+            "Kite Grid Opt-In Consent",
+            "Enabling Kite Grid lets this node execute [bold]sandboxed WebAssembly HTTP edge workers[/] dispatched by your chosen Coordinator.\n" +
+            "[grey]• Hard limits: CPU fuel cap, wall-clock timeout, linear memory cap, zero disk/network access.\n• Auto-yields whenever your own hosted sites receive heavy traffic.[/]",
+            KiteConsole.BrandAccent);
+
+        if (!console.Confirm("[bold cyan1]Contribute spare sandboxed CPU capacity to a Kite Grid Coordinator?[/]", defaultValue: false))
+        {
+            KiteConsole.WriteInfo(console, "Kite Grid remains disabled.");
+            return 0;
+        }
+
+        string coordinatorUrl = console.Prompt(
+            new TextPrompt<string>("[cyan1]Coordinator WebSocket or HTTP URL[/]:")
+                .DefaultValue("ws://127.0.0.1:8480/__kite/grid/ws")
+                .Validate(static u => Uri.TryCreate(u, UriKind.Absolute, out _)
+                    ? ValidationResult.Success()
+                    : ValidationResult.Error("[red]Enter a valid ws://, wss://, http://, or https:// URL.[/]")));
+
+        string region = console.Prompt(
+            new TextPrompt<string>("[cyan1]Node region label[/] [grey](e.g. eu-central, us-east)[/]:")
+                .DefaultValue("default"));
+
+        int maxJobs = console.Prompt(
+            new TextPrompt<int>("[cyan1]Max concurrent Wasm jobs[/]:")
+                .DefaultValue(4)
+                .Validate(static n => n is >= 1 and <= 64
+                    ? ValidationResult.Success()
+                    : ValidationResult.Error("[red]Must be between 1 and 64.[/]")));
+
+        int maxMemMb = console.Prompt(
+            new TextPrompt<int>("[cyan1]Max linear memory per job (MB)[/]:")
+                .DefaultValue(16)
+                .Validate(static n => n is >= 1 and <= 256
+                    ? ValidationResult.Success()
+                    : ValidationResult.Error("[red]Must be between 1 and 256 MB.[/]")));
+
+        bool requireSigned = console.Confirm("[cyan1]Require ECDSA-signed Wasm modules?[/]", defaultValue: true);
+
+        var svc = new KiteManagementService(layout);
+        await svc.EnsureDefaultWorkspaceSeededAsync(ct).ConfigureAwait(false);
+        await svc.MutateServerConfigAsync(srv =>
+        {
+            srv.Grid.Enabled = true;
+            srv.Grid.CoordinatorUrl = Kite.Grid.KiteGridNodeAgent.NormalizeWebSocketUri(coordinatorUrl).ToString();
+            srv.Grid.Region = region.Trim();
+            srv.Grid.MaxConcurrentJobs = maxJobs;
+            srv.Grid.MaxMemoryMbPerJob = maxMemMb;
+            srv.Grid.RequireSignedModules = requireSigned;
+        }, ct).ConfigureAwait(false);
+
+        KiteConsole.WriteSuccess(console, $"Kite Grid contributor enabled in {layout.ServerConfigPath}.");
+        KiteConsole.WriteInfo(console, $"Start with: kite run --home \"{layout.RootDirectory}\"");
+        return 0;
     }
 
     private static async Task<int> RunServiceWizardAsync(

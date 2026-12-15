@@ -96,6 +96,9 @@ public static class KiteCliRunner
             case "service":
                 return await KiteServiceManager.ExecuteAsync(args[1..], layout, output, error, ct).ConfigureAwait(false);
 
+            case "grid":
+                return await KiteGridCli.ExecuteAsync(args[1..], layout, outConsole, errConsole, ct).ConfigureAwait(false);
+
             case "schema":
                 return await ExportSchemaAsync(args, outConsole, output, errConsole, ct).ConfigureAwait(false);
 
@@ -777,6 +780,7 @@ public static class KiteCliRunner
         cmds.AddRow(Cmd("run", "[--home <path>] [--mesh auto|leader|peer|off] [--admin-port <n>] [--admin-basic <u:p>]"), "Run Kite.Server in the foreground with optional Headless Studio");
         cmds.AddRow(Cmd("admin", "[--port <n>] [--host <ip>] [--basic <u:p>] [--token <secret>]"), "Run the Headless Web Studio standalone against a KITE_HOME");
         cmds.AddRow(Cmd("service", "<install|uninstall|start|stop|restart|status> [--dry-run]"), "Manage Kite as a Windows Service, Linux systemd unit, or macOS launchd agent");
+        cmds.AddRow(Cmd("grid", "<enable|disable|status|coordinator|deploy|nodes|test|keygen>"), "Opt-in distributed sandboxed Wasm HTTP compute grid");
         cmds.AddRow(Cmd("start | stop | status", "[--home <path>]"), "Control or inspect the background Kite.Server daemon");
         cmds.AddRow(Cmd("validate | reload", "[--home <path>]"), "Validate *.site.json / *.pool.json configs or trigger atomic reload");
         cmds.AddRow(Cmd("route-test", "<url> [--home <path>]"), "Dry-run Host/SNI, virtual path, gateway, and rewrite resolution");

@@ -12,6 +12,7 @@ using Kite.Core.Models;
 using Kite.Core.Routing;
 using Kite.Core.Serialization;
 using Kite.Core.Storage;
+using Kite.Grid;
 using Kite.Server.HttpModules;
 using Kite.Server.LogStore;
 using Kite.Server.Observability;
@@ -53,6 +54,8 @@ public sealed class KiteServerEngine : IAsyncDisposable
     private readonly IKiteLogSink _logSink;
     private readonly EdgePluginHost _pluginHost = new();
     private readonly EdgeMeshCoordinator _meshCoordinator;
+    private KiteGridNodeAgent? _gridAgent;
+    private double _lastPublishedLocalRps;
     private RedisRespClient? _redisState;
     private readonly ConcurrentDictionary<string, ApplicationPoolSupervisor> _pools = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _poolToPrimarySiteId = new(StringComparer.OrdinalIgnoreCase);
@@ -130,6 +133,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
     public KiteLogStoreService LogStoreService => _logStoreServiceLazy.Value;
 
     public KiteHomeLayout Layout => _layout;
+    public KiteGridNodeAgent? GridAgent => _gridAgent;
     public FileSystemConfigMonitor ConfigMonitor => _configMonitor;
     public KiteRequestPipeline Pipeline => _pipeline;
     public HostRouteTable CurrentRouteTable => Volatile.Read(ref _routeTable);
@@ -287,6 +291,20 @@ public sealed class KiteServerEngine : IAsyncDisposable
             {
                 await ReconcileKestrelListenersAsync(snapshot, ct).ConfigureAwait(false);
             }
+
+            // 4. Reconcile opt-in Kite Grid contributor agent (zero overhead when grid.enabled == false)
+            if (snapshot.Server.Grid.Enabled && !string.IsNullOrWhiteSpace(snapshot.Server.Grid.CoordinatorUrl))
+            {
+                _gridAgent ??= new KiteGridNodeAgent(
+                    _layout,
+                    () => Volatile.Read(ref _lastPublishedLocalRps),
+                    defaultNodeId: snapshot.Server.Grid.NodeId ?? _meshCoordinator.InstanceId);
+                await _gridAgent.ReconcileConfigAsync(snapshot.Server.Grid, ct).ConfigureAwait(false);
+            }
+            else if (_gridAgent is not null)
+            {
+                await _gridAgent.ReconcileConfigAsync(snapshot.Server.Grid, ct).ConfigureAwait(false);
+            }
         }
         finally
         {
@@ -406,6 +424,7 @@ public sealed class KiteServerEngine : IAsyncDisposable
 
         // 3. Publish Server Status file with 60-second telemetry ring buffer
         TelemetrySampleBucket latestBucket = _pipeline.DrainIntervalTelemetry(now, out double globalAvgLatency);
+        Volatile.Write(ref _lastPublishedLocalRps, latestBucket.RequestsPerSecond);
         List<TelemetrySampleBucket> recentHistory;
         lock (_sampleLock)
         {
@@ -1144,6 +1163,11 @@ public sealed class KiteServerEngine : IAsyncDisposable
         if (_logStoreServiceLazy.IsValueCreated)
         {
             await _logStoreServiceLazy.Value.DisposeAsync().ConfigureAwait(false);
+        }
+        if (_gridAgent is not null)
+        {
+            await _gridAgent.DisposeAsync().ConfigureAwait(false);
+            _gridAgent = null;
         }
         _pluginHost.Dispose();
         _redisState?.Dispose();

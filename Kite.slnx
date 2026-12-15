@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Kite.Core/Kite.Core.csproj" />
+    <Project Path="src/Kite.Grid/Kite.Grid.csproj" />
     <Project Path="src/Kite.Server/Kite.Server.csproj" />
     <Project Path="src/Kite.Worker/Kite.Worker.csproj" />
     <Project Path="src/Kite.Management.Core/Kite.Management.Core.csproj" />

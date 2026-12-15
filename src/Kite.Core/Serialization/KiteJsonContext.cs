@@ -15,6 +15,7 @@ namespace Kite.Core.Serialization;
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(ServerConfig))]
 [JsonSerializable(typeof(AdminUiConfig))]
+[JsonSerializable(typeof(GridConfig))]
 [JsonSerializable(typeof(LogStoreConfig))]
 [JsonSerializable(typeof(ApplicationPoolConfig))]
 [JsonSerializable(typeof(SiteConfig))]

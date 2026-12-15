@@ -19,6 +19,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Kite.Core\Kite.Core.csproj" />
+    <ProjectReference Include="..\..\src\Kite.Grid\Kite.Grid.csproj" />
     <ProjectReference Include="..\..\src\Kite.Server\Kite.Server.csproj" />
     <ProjectReference Include="..\..\src\Kite.Worker\Kite.Worker.csproj" />
     <ProjectReference Include="..\..\src\Kite.Management.Core\Kite.Management.Core.csproj" />
